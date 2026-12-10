@@ -1,0 +1,122 @@
+<div align="center">
+
+# 🧹 Disk Space Optimizer
+
+### Your C: drive is full. Find out why in about 4 seconds.
+
+**A tiny, fast Windows app that scans your whole drive, finds what's eating your storage,<br>and tells you exactly what's safe to delete. Junk first.**
+
+[![Download](https://img.shields.io/badge/⬇_Download-Windows_.exe-2ea44f?style=for-the-badge)](https://github.com/FayFuhrer/disk-space-optimizer/releases/latest/download/disk-space-optimizer.exe)
+&nbsp;
+[![Made with Rust](https://img.shields.io/badge/Made_with-Rust-orange?style=for-the-badge&logo=rust)](https://www.rust-lang.org/)
+&nbsp;
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=for-the-badge)](LICENSE)
+
+No install · No account · No ads · No telemetry · One ~5 MB exe
+
+![Disk Space Optimizer screenshot](docs/screenshot.png)
+
+</div>
+
+---
+
+## 😩 Sound familiar?
+
+> *"Your disk is almost full."*
+> You open File Explorer, click around `C:\`, and have no idea what's using 100 GB.
+> You're scared to delete anything because what if it breaks Windows?
+
+**Disk Space Optimizer fixes exactly that.** It doesn't just show big folders. It **understands** them. It knows a Chrome cache from your photos, a Steam game from a Windows component, and a forgotten 4 GB driver download from something you actually need.
+
+On the first test machine it found **14 GB of pure junk** and **6.7 GB of unused games and apps** on a drive with less than 1 GB free.
+
+## ⚡ Why you'll love it
+
+| | |
+|---|---|
+| 🚀 **Stupidly fast** | Multi-threaded Rust scanner. A 110 GB drive with 600,000 files took **~4 seconds**. |
+| 🧠 **Knows what's safe** | 100+ built-in rules sort every folder from *"delete now"* to *"never touch"*. |
+| 🎯 **Prioritised, not just sorted** | Instead of a wall of folder sizes, you get a to-do list: the safest, biggest wins at the top. |
+| 🗑️ **One-click cleanup** | Clear caches and temp files straight from the app (to the Recycle Bin by default). |
+| 🎮 **Finds forgotten games** | Lists every Steam, Epic, Riot, GOG, Ubisoft, EA and Xbox game separately with its size. |
+| 🧾 **Proper uninstalls** | Programs are removed with their **official uninstaller**, never by deleting folders. |
+| 🔍 **Explore everything** | Drill-down folder explorer with size bars, plus a list of every file over 100 MB. |
+| 🪶 **Portable** | One exe. Run it from anywhere, even a USB stick. |
+
+## 🚦 The priority system
+
+Every folder gets a colour-coded priority so you know what to do at a glance:
+
+| | Priority | What it finds | What to do |
+|---|---|---|---|
+| 🟢 | **P1 · Highest** | Temp files, browser caches (Chrome, Edge, Firefox, Brave, Opera), shader caches, Windows Update leftovers, crash dumps, Recycle Bin, `node_modules`, npm/pip/cargo/NuGet caches, old driver installers | **Delete.** Apps rebuild these automatically. |
+| 🟠 | **P2 · High** | Games and launchers, Discord, Spotify, torrent clients, trial antivirus and other non-essential apps | **Uninstall** what you don't use. |
+| 🟡 | **P3 · Medium** | Other installed programs and app data | **Review.** Do you still use it? |
+| 🔵 | **P4 · Low** | Downloads, Videos, Pictures, Documents | **Your call.** Never deleted in bulk. |
+| ⚪ | **P5 · Keep** | Windows, drivers, installer caches | **Don't touch.** The app won't let you. |
+
+It also spots the sneaky stuff: `hiberfil.sys` (often 6+ GB, with the exact command to reclaim it), `Windows.old` after upgrades, leftover random-hex installer folders at `C:\`, and System Restore bloat.
+
+## 🛡️ Built to be safe
+
+- ♻️ Cleaning goes to the **Recycle Bin** by default. Permanent delete is opt-in.
+- ✅ **Every** destructive action asks for confirmation first.
+- 🔒 System folders and personal files **can't** be bulk-deleted.
+- 🔗 Junctions and symlinks are skipped, so nothing gets counted twice and nothing outside the folder gets deleted.
+- ☁️ OneDrive cloud-only files aren't counted (they don't use disk space).
+- 🚫 Files that are in use are skipped automatically.
+- 👀 100% local. It never connects to the internet.
+
+## 📥 Get it
+
+1. **[Download `disk-space-optimizer.exe`](https://github.com/FayFuhrer/disk-space-optimizer/releases/latest/download/disk-space-optimizer.exe)**
+2. Double-click it. *(Windows SmartScreen may warn about an unsigned app. Click **More info → Run anyway**.)*
+3. Hit **Scan drive**.
+
+💡 Click **Restart as administrator** to also scan protected folders and clean `Windows\Temp` and the Windows Update cache.
+
+Want it to scan as soon as it opens? Run `disk-space-optimizer.exe --scan`.
+
+## 🛠️ Build from source
+
+```powershell
+git clone https://github.com/FayFuhrer/disk-space-optimizer.git
+cd disk-space-optimizer
+cargo build --release
+```
+
+Works with the standard MSVC Rust toolchain. With the GNU toolchain, install MinGW (`winget install BrechtSanders.WinLibs.POSIX.UCRT`) and use `.\build.ps1 -Run`.
+
+Run the tests (the second one does a real scan of `C:`):
+```powershell
+cargo test --release -- --include-ignored --nocapture
+```
+
+### Project layout
+| File | What it does |
+|---|---|
+| `src/scanner.rs` | Parallel directory scanner (rayon) |
+| `src/rules.rs` | **The brain:** all classification rules. Easy to extend. |
+| `src/analysis.rs` | Turns the folder tree into a prioritised to-do list |
+| `src/winutil.rs` | Windows bits: Recycle Bin, uninstall registry, disk info |
+| `src/main.rs` | The UI (egui) |
+
+## 🤝 Contributing
+
+Found a big junk folder the app doesn't recognise? **That's the most useful contribution there is.** Add a one-line rule to [`src/rules.rs`](src/rules.rs):
+
+```rust
+rule(r"users\*\appdata\local\someapp\cache", Junk, "SomeApp cache", APP_CACHE_NOTE),
+```
+
+…and open a PR, or just [open an issue](https://github.com/FayFuhrer/disk-space-optimizer/issues) with the path and what it is.
+
+## ⭐ If it saved you some gigabytes…
+
+…a star helps other people find it. Thanks!
+
+---
+
+<div align="center">
+<sub>MIT licensed · Made with 🦀 Rust and <a href="https://github.com/emilk/egui">egui</a> · Not affiliated with Microsoft</sub>
+</div>
