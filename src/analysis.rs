@@ -1,6 +1,7 @@
 //! Turns the scanned tree into a prioritised list of cleanup candidates.
 
-use crate::rules::{self, Category, Special};
+use crate::i18n::{tr, trf};
+use crate::rules::{self, Category, Label, Special};
 use crate::scanner::{BigFile, DirNode};
 
 /// Junk folders smaller than this are not listed.
@@ -16,8 +17,9 @@ pub struct Rec {
     /// Full folder size.
     pub full: u64,
     pub cat: Category,
-    pub label: String,
-    pub note: String,
+    pub label: Label,
+    /// English note; use `tr` to display.
+    pub note: &'static str,
     pub special: Special,
     pub uninstall: Option<usize>,
 }
@@ -26,7 +28,18 @@ pub struct FileRec {
     pub path: String,
     pub size: u64,
     pub cat: Category,
-    pub note: String,
+    note: &'static str,
+    inside: Option<Label>,
+}
+
+impl FileRec {
+    /// Advice for this file in the current language.
+    pub fn note_text(&self) -> String {
+        match &self.inside {
+            Some(l) => trf(self.note, &[&l.text()]),
+            None => tr(self.note).to_string(),
+        }
+    }
 }
 
 pub fn join(parent: &str, name: &str) -> String {
@@ -112,8 +125,8 @@ pub fn build_files(mut big: Vec<BigFile>, root_path: &str) -> Vec<FileRec> {
     big.truncate(MAX_FILES);
     big.into_iter()
         .map(|f| {
-            let (cat, note) = rules::classify_file(&rel_segs(root_path, &f.path));
-            FileRec { path: f.path, size: f.size, cat, note }
+            let (cat, note, inside) = rules::classify_file(&rel_segs(root_path, &f.path));
+            FileRec { path: f.path, size: f.size, cat, note, inside }
         })
         .collect()
 }
@@ -177,7 +190,7 @@ mod tests {
             let total: u64 = v.iter().map(|r| r.size).sum();
             println!("\n== P{} {} : {} in {} items", cat.priority(), cat.name(), fmt_size(total), v.len());
             for r in v.iter().take(8) {
-                println!("  {:>10}  {:<40} {}", fmt_size(r.size), r.label, r.path);
+                println!("  {:>10}  {:<40} {}", fmt_size(r.size), r.label.text(), r.path);
             }
         }
         println!("\n== Largest files");

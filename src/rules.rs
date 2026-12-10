@@ -4,8 +4,17 @@
 //! A segment `*` matches any one folder, `abc*` matches names starting with
 //! "abc", and a leading `**\` lets the pattern match at any depth.
 
+use crate::i18n::{tr, trf};
 use eframe::egui::Color32;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::OnceLock;
+
+static LIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Tell the palette whether the UI is currently light (darker, higher-contrast colours).
+pub fn set_light(light: bool) {
+    LIGHT.store(light, Relaxed);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Category {
@@ -31,43 +40,81 @@ impl Category {
 
     pub fn name(self) -> &'static str {
         match self {
-            Category::Junk => "Junk / cache",
-            Category::NonEssential => "Non-essential apps & games",
-            Category::OtherProgram => "Other apps (review)",
-            Category::Personal => "Personal files",
-            Category::System => "System (keep)",
+            Category::Junk => tr("Junk / cache"),
+            Category::NonEssential => tr("Non-essential apps & games"),
+            Category::OtherProgram => tr("Other apps (review)"),
+            Category::Personal => tr("Personal files"),
+            Category::System => tr("System (keep)"),
         }
     }
 
     pub fn short(self) -> &'static str {
         match self {
-            Category::Junk => "Highest",
-            Category::NonEssential => "High",
-            Category::OtherProgram => "Medium",
-            Category::Personal => "Low",
-            Category::System => "Keep",
+            Category::Junk => tr("Highest"),
+            Category::NonEssential => tr("High"),
+            Category::OtherProgram => tr("Medium"),
+            Category::Personal => tr("Low"),
+            Category::System => tr("Keep"),
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            Category::Junk => "Temporary files and caches. Safe to delete; apps rebuild them when needed.",
-            Category::NonEssential => "Games, launchers and apps Windows doesn't need. Uninstall the ones you don't use.",
-            Category::OtherProgram => "Installed software and app data. Check if you still use it before uninstalling.",
-            Category::Personal => "Your own files. Only you can decide; review them yourself.",
-            Category::System => "Needed by Windows, drivers or installers. Don't delete these manually.",
+            Category::Junk => tr("Temporary files and caches. Safe to delete; apps rebuild them when needed."),
+            Category::NonEssential => tr("Games, launchers and apps Windows doesn't need. Uninstall the ones you don't use."),
+            Category::OtherProgram => tr("Installed software and app data. Check if you still use it before uninstalling."),
+            Category::Personal => tr("Your own files. Only you can decide; review them yourself."),
+            Category::System => tr("Needed by Windows, drivers or installers. Don't delete these manually."),
         }
     }
 
     pub fn color(self) -> Color32 {
-        match self {
-            Category::Junk => Color32::from_rgb(46, 204, 113),
-            Category::NonEssential => Color32::from_rgb(243, 139, 50),
-            Category::OtherProgram => Color32::from_rgb(241, 196, 15),
-            Category::Personal => Color32::from_rgb(82, 166, 235),
-            Category::System => Color32::from_rgb(150, 160, 165),
+        if LIGHT.load(Relaxed) {
+            match self {
+                Category::Junk => Color32::from_rgb(18, 130, 62),
+                Category::NonEssential => Color32::from_rgb(196, 88, 0),
+                Category::OtherProgram => Color32::from_rgb(150, 110, 0),
+                Category::Personal => Color32::from_rgb(20, 100, 180),
+                Category::System => Color32::from_rgb(95, 105, 110),
+            }
+        } else {
+            match self {
+                Category::Junk => Color32::from_rgb(46, 204, 113),
+                Category::NonEssential => Color32::from_rgb(243, 139, 50),
+                Category::OtherProgram => Color32::from_rgb(241, 196, 15),
+                Category::Personal => Color32::from_rgb(82, 166, 235),
+                Category::System => Color32::from_rgb(150, 160, 165),
+            }
         }
     }
+}
+
+/// A translatable label: an English key, optionally with one `{0}` argument
+/// (e.g. a folder name). Translated when displayed, so switching language
+/// updates existing scan results.
+#[derive(Clone, Debug)]
+pub struct Label {
+    pub key: &'static str,
+    pub arg: Option<String>,
+}
+
+impl Label {
+    pub fn text(&self) -> String {
+        match &self.arg {
+            Some(a) => trf(self.key, &[a]),
+            None => tr(self.key).to_string(),
+        }
+    }
+}
+
+/// Marks a label template with a `{0}` argument (lets the translation test find it).
+fn lbl(key: &'static str, arg: &str) -> Label {
+    Label { key, arg: Some(arg.to_string()) }
+}
+
+/// Marks a note string as translatable (lets the translation test find it).
+const fn note(s: &'static str) -> &'static str {
+    s
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,7 +257,7 @@ static RULES: &[Rule] = &[
     rule(r"users\*\onedrive*", Personal, "OneDrive", "Synced files. Use 'Free up space' in OneDrive to make files cloud-only (cloud-only files are not counted here)."),
 
     // ---------------- System ----------------
-    rule(r"windows", System, "Windows", "The operating system. Never delete files here manually. Tip: run 'Dism /Online /Cleanup-Image /StartComponentCleanup' as administrator to shrink WinSxS. The size may look larger than it is because WinSxS uses hard links."),
+    rule(r"windows", System, "Windows", "The operating system. Never delete files here manually. Tip: run 'Dism /Online /Cleanup-Image /StartComponentCleanup' as administrator to shrink WinSxS. Hard links inside WinSxS are counted only once."),
     rule(r"program files\windowsapps", System, "Microsoft Store apps", "Store apps and games. Remove them via Settings → Apps → Installed apps. Usually only readable as administrator."),
     rule(r"programdata\package cache", System, "Installer package cache", "Used by Visual Studio, .NET, etc. to repair and uninstall. Deleting it breaks uninstallers."),
     rule(r"programdata\microsoft", System, "Windows program data", "Windows components (Defender, search index, etc.). Keep."),
@@ -319,15 +366,16 @@ fn compiled() -> &'static Compiled {
 
 pub struct Match {
     pub cat: Category,
-    pub label: String,
-    pub note: String,
+    pub label: Label,
+    /// English note; translate with `tr` when showing it.
+    pub note: &'static str,
     pub special: Special,
     /// Matched an explicit rule (as opposed to a generic fallback).
     pub from_rule: bool,
 }
 
-fn fallback(cat: Category, label: String, note: &str) -> Option<Match> {
-    Some(Match { cat, label, note: note.to_string(), special: Special::None, from_rule: false })
+fn fallback(cat: Category, label: Label, note: &'static str) -> Option<Match> {
+    Some(Match { cat, label, note, special: Special::None, from_rule: false })
 }
 
 /// Classify a folder. `segs` are its lowercase path segments relative to the
@@ -350,8 +398,8 @@ pub fn classify(segs: &[String], name: &str) -> Option<Match> {
         }
         return Some(Match {
             cat: r.cat,
-            label: r.label.to_string(),
-            note: r.note.to_string(),
+            label: Label { key: r.label, arg: None },
+            note: r.note,
             special: r.special,
             from_rule: true,
         });
@@ -366,33 +414,33 @@ pub fn classify(segs: &[String], name: &str) -> Option<Match> {
     let is_appdata = c.appdata_roots.iter().any(|p| p.matches(parent));
     if is_program || is_appdata {
         if SYSTEM_NAMES.contains(&last) {
-            return fallback(System, format!("System component: {name}"), "Part of Windows, drivers or shared runtimes. Keep it.");
+            return fallback(System, lbl("System component: {0}", name), note("Part of Windows, drivers or shared runtimes. Keep it."));
         }
-        let kind = if is_program { "Program" } else { "App data" };
+        let label = if is_program { lbl("Program: {0}", name) } else { lbl("App data: {0}", name) };
         if NONESSENTIAL_NAMES.iter().any(|n| last.starts_with(n)) {
             return fallback(
                 NonEssential,
-                format!("{kind}: {name}"),
-                "Not required by Windows. If you don't use it, uninstall it (button below or Settings → Apps) instead of deleting the folder.",
+                label,
+                note("Not required by Windows. If you don't use it, uninstall it (button below or Settings → Apps) instead of deleting the folder."),
             );
         }
         return if is_program {
-            fallback(OtherProgram, format!("Program: {name}"), "Installed software. Check whether you still use it, and uninstall it properly instead of deleting the folder.")
+            fallback(OtherProgram, label, note("Installed software. Check whether you still use it, and uninstall it properly instead of deleting the folder."))
         } else {
-            fallback(OtherProgram, format!("App data: {name}"), "Settings and data stored by an app. Usually removed when that app is uninstalled; deleting it by hand can reset or break the app.")
+            fallback(OtherProgram, label, note("Settings and data stored by an app. Usually removed when that app is uninstalled; deleting it by hand can reset or break the app."))
         };
     }
     if segs.len() == 1 {
         if last.len() >= 16 && last.chars().all(|c| c.is_ascii_hexdigit()) {
-            return fallback(OtherProgram, format!("Folder: {name}"), "A random hex-named folder at the drive root is usually a leftover from an installer or update that extracted files here and didn't clean up. Check its contents; it's normally safe to delete.");
+            return fallback(OtherProgram, lbl("Folder: {0}", name), note("A random hex-named folder at the drive root is usually a leftover from an installer or update that extracted files here and didn't clean up. Check its contents; it's normally safe to delete."));
         }
-        return fallback(OtherProgram, format!("Folder: {name}"), "A folder at the top of the drive that the rules don't recognise. Check what created it before removing it.");
+        return fallback(OtherProgram, lbl("Folder: {0}", name), note("A folder at the top of the drive that the rules don't recognise. Check what created it before removing it."));
     }
     if segs.len() == 3 && segs[0] == "users" && last.starts_with('.') {
-        return fallback(OtherProgram, format!("Tool data: {name}"), "Settings, toolchains or caches of a developer tool or app (dot-folder). Removing it uninstalls or resets that tool.");
+        return fallback(OtherProgram, lbl("Tool data: {0}", name), note("Settings, toolchains or caches of a developer tool or app (dot-folder). Removing it uninstalls or resets that tool."));
     }
     if segs.len() == 3 && segs[0] == "users" {
-        return fallback(Personal, format!("User folder: {name}"), "A folder in your user profile. Review its contents yourself.");
+        return fallback(Personal, lbl("User folder: {0}", name), note("A folder in your user profile. Review its contents yourself."));
     }
     None
 }
@@ -402,26 +450,33 @@ pub fn effective(segs: &[String]) -> Option<Match> {
     (1..=segs.len()).rev().find_map(|k| classify(&segs[..k], &segs[k - 1]))
 }
 
-/// Category and advice for a single large file.
-pub fn classify_file(segs: &[String]) -> (Category, String) {
+/// Category and advice for a single large file: (category, English note,
+/// classified parent folder if the note is "Inside: {0}").
+pub fn classify_file(segs: &[String]) -> (Category, &'static str, Option<Label>) {
     let name = segs.last().map(String::as_str).unwrap_or("");
     match name {
         "hiberfil.sys" if segs.len() == 1 => {
-            return (System, "Hibernation file. To reclaim it, run 'powercfg -h off' in an administrator terminal (turns off hibernate and Fast Startup).".into())
+            return (System, note("Hibernation file. To reclaim it, run 'powercfg -h off' in an administrator terminal (turns off hibernate and Fast Startup)."), None)
         }
         "pagefile.sys" | "swapfile.sys" if segs.len() == 1 => {
-            return (System, "Virtual memory file. Can be resized under System → Advanced system settings → Performance → Virtual memory.".into())
+            return (System, note("Virtual memory file. Can be resized under System → Advanced system settings → Performance → Virtual memory."), None)
         }
-        "memory.dmp" => return (Junk, "Crash dump from a past system crash. Safe to delete.".into()),
+        "memory.dmp" => return (Junk, note("Crash dump from a past system crash. Safe to delete."), None),
         _ => {}
     }
     let ext = name.rsplit('.').next().unwrap_or("");
     let in_downloads = segs.len() > 2 && segs[0] == "users" && segs[2] == "downloads";
     if in_downloads && ["iso", "zip", "rar", "7z", "exe", "msi", "tar", "gz"].contains(&ext) {
-        return (Personal, "Installer or archive in Downloads. Usually safe to delete once installed/extracted.".into());
+        return (Personal, note("Installer or archive in Downloads. Usually safe to delete once installed/extracted."), None);
     }
     match effective(&segs[..segs.len().saturating_sub(1)]) {
-        Some(m) => (m.cat, format!("Inside: {}", m.label)),
-        None => (OtherProgram, "Not recognised. Check what it is before deleting.".into()),
+        Some(m) => (m.cat, note("Inside: {0}"), Some(m.label)),
+        None => (OtherProgram, note("Not recognised. Check what it is before deleting."), None),
     }
+}
+
+/// All rule labels and notes (for the translation coverage test).
+#[cfg(test)]
+pub fn rule_texts() -> Vec<&'static str> {
+    RULES.iter().flat_map(|r| [r.label, r.note]).collect()
 }

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod analysis;
+mod i18n;
 mod rules;
 mod scanner;
 mod winutil;
@@ -9,11 +10,12 @@ mod winutil;
 mod tests;
 
 use analysis::{fmt_size, rel_segs, FileRec, Rec};
-use eframe::egui::{self, Align, Align2, Color32, Layout, RichText};
+use eframe::egui::{self, Align, Align2, Color32, Layout, RichText, ThemePreference};
 use egui_extras::{Column, TableBuilder};
+use i18n::{tr, trf, Lang};
 use rules::{Category, Special};
 use scanner::{DirNode, Progress};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -27,14 +29,78 @@ fn main() -> eframe::Result<()> {
         .stack_size(16 * 1024 * 1024)
         .build_global();
 
+    let settings = Settings::load();
+    i18n::set_lang(settings.lang);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Disk Space Optimizer")
+            .with_title(tr("Disk Space Optimizer"))
             .with_inner_size([1320.0, 820.0])
             .with_min_inner_size([960.0, 560.0]),
         ..Default::default()
     };
-    eframe::run_native("Disk Space Optimizer", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    eframe::run_native("Disk Space Optimizer", options, Box::new(move |cc| Ok(Box::new(App::new(cc, settings)))))
+}
+
+// ---------------------------------------------------------------------------
+// Settings (theme + language), stored in %APPDATA%\DiskSpaceOptimizer\settings.ini
+
+#[derive(Clone, Copy)]
+struct Settings {
+    theme: ThemePreference,
+    lang: Lang,
+}
+
+impl Settings {
+    fn path() -> Option<PathBuf> {
+        std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("DiskSpaceOptimizer").join("settings.ini"))
+    }
+
+    fn load() -> Self {
+        let default_lang = if winutil::system_lang_is_simplified_chinese() { Lang::Zh } else { Lang::En };
+        let mut s = Settings { theme: ThemePreference::System, lang: default_lang };
+        let text = Self::path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+        for line in text.lines() {
+            match line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) {
+                Some(("theme", "light")) => s.theme = ThemePreference::Light,
+                Some(("theme", "dark")) => s.theme = ThemePreference::Dark,
+                Some(("theme", "system")) => s.theme = ThemePreference::System,
+                Some(("lang", code)) => s.lang = Lang::from_code(code).unwrap_or(s.lang),
+                _ => {}
+            }
+        }
+        s
+    }
+
+    fn save(&self) {
+        let Some(p) = Self::path() else { return };
+        let theme = match self.theme {
+            ThemePreference::Light => "light",
+            ThemePreference::Dark => "dark",
+            ThemePreference::System => "system",
+        };
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(p, format!("theme={theme}\nlang={}\n", self.lang.code()));
+    }
+}
+
+/// egui's built-in fonts have no CJK glyphs, so Chinese/Japanese/Korean
+/// folder names would show as boxes. Add the fonts that ship with Windows as
+/// fallbacks (YaHei/SimSun for Chinese, Yu Gothic for Japanese, Malgun for Korean).
+fn install_fallback_fonts(ctx: &egui::Context) {
+    let fonts_dir = std::env::var_os("WINDIR").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from).join("Fonts");
+    let groups: [&[&str]; 3] = [&["msyh.ttc", "msyh.ttf", "simsun.ttc", "simhei.ttf"], &["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"], &["malgun.ttf", "gulim.ttc"]];
+    let mut defs = egui::FontDefinitions::default();
+    for (gi, group) in groups.iter().enumerate() {
+        let Some(bytes) = group.iter().find_map(|f| std::fs::read(fonts_dir.join(f)).ok()) else { continue };
+        let name = format!("fallback-{gi}");
+        defs.font_data.insert(name.clone(), egui::FontData::from_owned(bytes));
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            defs.families.entry(family).or_default().push(name.clone());
+        }
+    }
+    ctx.set_fonts(defs);
 }
 
 // ---------------------------------------------------------------------------
@@ -86,6 +152,7 @@ enum Action {
 struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
+    settings: Settings,
     drives: Vec<String>,
     drive: String,
     disk: Option<(u64, u64)>,
@@ -119,8 +186,9 @@ struct App {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        cc.egui_ctx.set_theme(egui::Theme::Dark);
+    fn new(cc: &eframe::CreationContext<'_>, settings: Settings) -> Self {
+        install_fallback_fonts(&cc.egui_ctx);
+        cc.egui_ctx.set_theme(settings.theme);
         let (tx, rx) = channel();
         {
             let tx = tx.clone();
@@ -130,9 +198,11 @@ impl App {
         }
         let drives = winutil::list_drives();
         let drive = if drives.iter().any(|d| d == "C:\\") { "C:\\".to_string() } else { drives.first().cloned().unwrap_or_else(|| "C:\\".into()) };
+        let args: Vec<String> = std::env::args().collect();
         Self {
             tx,
             rx,
+            settings,
             disk: winutil::disk_space(&drive),
             drives,
             drive,
@@ -156,7 +226,7 @@ impl App {
             pending: None,
             busy: false,
             status: String::new(),
-            autoscan: std::env::args().any(|a| a == "--scan"),
+            autoscan: args.iter().any(|a| a == "--scan"),
         }
     }
 
@@ -215,16 +285,20 @@ impl App {
                 }
                 Msg::Scan(out) => {
                     self.scanning = false;
-                    let mut s = format!("Scan finished in {:.1}s.", out.elapsed.as_secs_f32());
-                    if out.cancelled {
-                        s = "Scan cancelled - results are partial.".into();
-                    }
+                    let mut s = if out.cancelled {
+                        tr("Scan cancelled - results are partial.").to_string()
+                    } else {
+                        trf("Scan finished in {0}s.", &[&format!("{:.1}", out.elapsed.as_secs_f32())])
+                    };
                     if out.denied > 0 {
-                        s += &format!(" {} folders couldn't be read", out.denied);
-                        s += if self.admin { "." } else { " (restart as administrator to include them)." };
+                        s += &if self.admin {
+                            trf(" {0} folders couldn't be read.", &[&out.denied])
+                        } else {
+                            trf(" {0} folders couldn't be read (restart as administrator to include them).", &[&out.denied])
+                        };
                     }
                     if out.shared > 0 {
-                        s += &format!(" {} of WinSxS hard links were counted only once.", fmt_size(out.shared));
+                        s += &trf(" {0} of WinSxS hard links were counted only once.", &[&fmt_size(out.shared)]);
                     }
                     self.status = s;
                     self.checked = out.recs.iter().map(bulk_cleanable).collect();
@@ -245,18 +319,16 @@ impl App {
                     }
                     self.status = if bin {
                         match first_error {
-                            None => format!("Recycle Bin emptied - freed {}.", fmt_size(freed)),
-                            Some(e) => format!("Could not empty the Recycle Bin: {e}"),
+                            None => trf("Recycle Bin emptied - freed {0}.", &[&fmt_size(freed)]),
+                            Some(e) => trf("Could not empty the Recycle Bin: {0}", &[&e]),
                         }
                     } else {
-                        let what = if n == 1 { "1 folder".to_string() } else { format!("{n} folders") };
-                        let mut s = format!("Freed {} from {what} ({removed} items deleted", fmt_size(freed));
+                        let mut s = trf("Freed {0} from {1} folder(s), {2} items deleted.", &[&fmt_size(freed), &n, &removed]);
                         if failed > 0 {
-                            s += &format!(", {failed} skipped because they're in use or need administrator rights");
+                            s += &trf(" {0} skipped because they're in use or need administrator rights.", &[&failed]);
                         }
-                        s += ").";
                         if !permanent && freed > 0 {
-                            s += " Items are in the Recycle Bin: empty it to actually free the space.";
+                            s += tr(" Items are in the Recycle Bin: empty it to actually free the space.");
                         }
                         s
                     };
@@ -267,12 +339,12 @@ impl App {
                     match result {
                         Ok(()) => {
                             self.remove_file_from_data(&path, size);
-                            self.status = format!("Deleted {path} ({}).", fmt_size(size));
+                            self.status = trf("Deleted {0} ({1}).", &[&path, &fmt_size(size)]);
                             if !permanent {
-                                self.status += " It is in the Recycle Bin until you empty it.";
+                                self.status += tr(" It is in the Recycle Bin until you empty it.");
                             }
                         }
-                        Err(e) => self.status = format!("Couldn't delete {path}: {e}"),
+                        Err(e) => self.status = trf("Couldn't delete {0}: {1}", &[&path, &e]),
                     }
                     self.disk = winutil::disk_space(&self.drive);
                 }
@@ -346,7 +418,7 @@ impl App {
                 let done = Arc::new(AtomicUsize::new(0));
                 self.clean_progress = Some((done.clone(), paths.len()));
                 self.busy = true;
-                self.status = if bin { "Emptying Recycle Bin...".into() } else { format!("Cleaning {} folder(s)...", paths.len()) };
+                self.status = if bin { tr("Emptying Recycle Bin...").to_string() } else { trf("Cleaning {0} folder(s)...", &[&paths.len()]) };
                 std::thread::spawn(move || {
                     let mut results = Vec::with_capacity(paths.len());
                     for path in paths {
@@ -370,8 +442,8 @@ impl App {
             Pending::Uninstall(i) => {
                 if let Some(u) = d.recs[i].uninstall.and_then(|u| self.uninstall.get(u)) {
                     self.status = match winutil::run_uninstaller(&u.command) {
-                        Ok(()) => format!("Started the uninstaller for {}. Rescan when it's finished to update the sizes.", u.name),
-                        Err(e) => format!("Couldn't start the uninstaller: {e}"),
+                        Ok(()) => trf("Started the uninstaller for {0}. Rescan when it's finished to update the sizes.", &[&u.name]),
+                        Err(e) => trf("Couldn't start the uninstaller: {0}", &[&e]),
                     };
                 }
             }
@@ -420,9 +492,9 @@ impl App {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.heading(RichText::new("Disk Space Optimizer").strong());
+                ui.heading(RichText::new(tr("Disk Space Optimizer")).strong());
                 ui.separator();
-                ui.label("Drive:");
+                ui.label(tr("Drive:"));
                 let before = self.drive.clone();
                 ui.add_enabled_ui(!self.scanning, |ui| {
                     egui::ComboBox::from_id_salt("drive").selected_text(&self.drive).show_ui(ui, |ui| {
@@ -435,31 +507,33 @@ impl App {
                     self.disk = winutil::disk_space(&self.drive);
                 }
                 if self.scanning {
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tr("Cancel")).clicked() {
                         self.progress.cancel.store(true, Relaxed);
                     }
                     ui.spinner();
                 } else {
-                    let label = if self.data.is_some() { "Rescan" } else { "Scan drive" };
-                    let btn = egui::Button::new(RichText::new(label).strong()).fill(Color32::from_rgb(40, 110, 200));
+                    let label = if self.data.is_some() { tr("Rescan") } else { tr("Scan drive") };
+                    let btn = egui::Button::new(RichText::new(label).strong().color(Color32::WHITE)).fill(Color32::from_rgb(40, 110, 200));
                     if ui.add_enabled(!self.busy, btn).clicked() {
                         self.start_scan(ctx);
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if self.admin {
-                        ui.label(RichText::new("Running as administrator").color(Category::Junk.color()));
+                        ui.label(RichText::new(tr("Running as administrator")).color(Category::Junk.color()));
                     } else if ui
-                        .button("Restart as administrator")
-                        .on_hover_text("Needed to scan protected folders and clean Windows\\Temp or the Windows Update cache.")
+                        .button(tr("Restart as administrator"))
+                        .on_hover_text(tr("Needed to scan protected folders and clean Windows\\Temp or the Windows Update cache."))
                         .clicked()
                     {
                         if winutil::relaunch_as_admin() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         } else {
-                            self.status = "Administrator restart was cancelled.".into();
+                            self.status = tr("Administrator restart was cancelled.").to_string();
                         }
                     }
+                    ui.separator();
+                    self.settings_pickers(ui, ctx);
                 });
             });
 
@@ -467,7 +541,7 @@ impl App {
             if let Some((total, free)) = self.disk {
                 ui.add(
                     egui::ProgressBar::new(used as f32 / total as f32)
-                        .text(format!("{} used of {}  -  {} free", fmt_size(used), fmt_size(total), fmt_size(free))),
+                        .text(trf("{0} used of {1}  -  {2} free", &[&fmt_size(used), &fmt_size(total), &fmt_size(free)])),
                 );
             }
 
@@ -475,11 +549,9 @@ impl App {
                 let p = &self.progress;
                 let bytes = p.bytes.load(Relaxed);
                 let frac = if used > 0 { (bytes as f32 / used as f32).min(0.99) } else { 0.0 };
-                ui.add(egui::ProgressBar::new(frac).animate(true).text(format!(
-                    "Scanning... {} files, {} counted, {:.0}s",
-                    p.files.load(Relaxed),
-                    fmt_size(bytes),
-                    self.scan_started.elapsed().as_secs_f32()
+                ui.add(egui::ProgressBar::new(frac).animate(true).text(trf(
+                    "Scanning... {0} files, {1} counted, {2}s",
+                    &[&p.files.load(Relaxed), &fmt_size(bytes), &format!("{:.0}", self.scan_started.elapsed().as_secs_f32())],
                 )));
                 let cur = p.current.lock().map(|c| c.clone()).unwrap_or_default();
                 ui.label(RichText::new(cur).small().weak());
@@ -487,7 +559,11 @@ impl App {
 
             if let Some((done, total)) = &self.clean_progress {
                 let done = done.load(Relaxed);
-                ui.add(egui::ProgressBar::new(done as f32 / (*total).max(1) as f32).animate(true).text(format!("Cleaning... {done} of {total} folders")));
+                ui.add(
+                    egui::ProgressBar::new(done as f32 / (*total).max(1) as f32)
+                        .animate(true)
+                        .text(trf("Cleaning... {0} of {1} folders", &[&done, total])),
+                );
             }
             if !self.status.is_empty() {
                 ui.label(RichText::new(&self.status).italics());
@@ -495,7 +571,7 @@ impl App {
 
             if let Some(d) = &self.data {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Show:");
+                    ui.label(tr("Show:"));
                     for cat in Category::ALL {
                         let total: u64 = d.recs.iter().filter(|r| r.cat == cat).map(|r| r.size).sum();
                         let i = cat as usize;
@@ -510,23 +586,51 @@ impl App {
         });
     }
 
+    /// Language and theme pickers (laid out right-to-left).
+    fn settings_pickers(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let before = (self.settings.theme, self.settings.lang);
+        egui::ComboBox::from_id_salt("lang").selected_text(self.settings.lang.native_name()).show_ui(ui, |ui| {
+            for l in Lang::ALL {
+                ui.selectable_value(&mut self.settings.lang, l, l.native_name());
+            }
+        });
+        ui.label(tr("Language:"));
+        let theme_name = |t: ThemePreference| match t {
+            ThemePreference::System => tr("System"),
+            ThemePreference::Light => tr("Light"),
+            ThemePreference::Dark => tr("Dark"),
+        };
+        egui::ComboBox::from_id_salt("theme").selected_text(theme_name(self.settings.theme)).show_ui(ui, |ui| {
+            for t in [ThemePreference::System, ThemePreference::Light, ThemePreference::Dark] {
+                ui.selectable_value(&mut self.settings.theme, t, theme_name(t));
+            }
+        });
+        ui.label(tr("Theme:"));
+        if (self.settings.theme, self.settings.lang) != before {
+            ctx.set_theme(self.settings.theme);
+            i18n::set_lang(self.settings.lang);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(tr("Disk Space Optimizer").to_string()));
+            self.settings.save();
+        }
+    }
+
     fn central(&mut self, ctx: &egui::Context) -> Option<Action> {
         let mut action = None;
         egui::CentralPanel::default().show(ctx, |ui| {
             if self.data.is_none() {
                 ui.centered_and_justified(|ui| {
                     if self.scanning {
-                        ui.label("Scanning the drive. This can take a few minutes on a full disk...");
+                        ui.label(tr("Scanning the drive. This can take a few minutes on a full disk..."));
                     } else {
-                        ui.label(RichText::new("Pick a drive and press \"Scan drive\" to see what is using your storage.").size(16.0));
+                        ui.label(RichText::new(tr("Pick a drive and press \"Scan drive\" to see what is using your storage.")).size(16.0));
                     }
                 });
                 return;
             }
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, Tab::Recs, RichText::new("Cleanup priorities").strong());
-                ui.selectable_value(&mut self.tab, Tab::Tree, RichText::new("Folder explorer").strong());
-                ui.selectable_value(&mut self.tab, Tab::Files, RichText::new("Largest files").strong());
+                ui.selectable_value(&mut self.tab, Tab::Recs, RichText::new(tr("Cleanup priorities")).strong());
+                ui.selectable_value(&mut self.tab, Tab::Tree, RichText::new(tr("Folder explorer")).strong());
+                ui.selectable_value(&mut self.tab, Tab::Files, RichText::new(tr("Largest files")).strong());
             });
             ui.separator();
             action = match self.tab {
@@ -540,9 +644,9 @@ impl App {
 
     fn recs_view(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         ui.horizontal(|ui| {
-            ui.label("Search:");
+            ui.label(tr("Search:"));
             ui.add(egui::TextEdit::singleline(&mut self.search).desired_width(220.0));
-            ui.label(RichText::new("Sorted by priority (P1 = delete first), then size. Click a row for details and actions.").weak());
+            ui.label(RichText::new(tr("Sorted by priority (P1 = delete first), then size. Click a row for details and actions.")).weak());
         });
         let d = self.data.as_ref()?;
         let mut action = None;
@@ -557,23 +661,24 @@ impl App {
         if n_cleanable > 0 {
             egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    let label = RichText::new(format!("Clean {} selected junk folders ({})", n_sel, fmt_size(sel_size)))
+                    let text_color = if ui.visuals().dark_mode { Color32::BLACK } else { Color32::WHITE };
+                    let label = RichText::new(trf("Clean {0} selected junk folders ({1})", &[&n_sel, &fmt_size(sel_size)]))
                         .strong()
-                        .color(Color32::BLACK);
+                        .color(text_color);
                     let btn = egui::Button::new(label).fill(Category::Junk.color());
                     if ui.add_enabled(!self.busy && n_sel > 0, btn).clicked() {
                         let idxs = self.checked.iter().enumerate().filter(|(_, &c)| c).map(|(i, _)| i).collect();
                         action = Some(Action::Ask(Pending::CleanMany(idxs)));
                     }
-                    if ui.link("Select all junk").clicked() {
+                    if ui.link(tr("Select all junk")).clicked() {
                         self.checked = d.recs.iter().map(bulk_cleanable).collect();
                     }
-                    if ui.link("Select none").clicked() {
+                    if ui.link(tr("Select none")).clicked() {
                         self.checked.iter_mut().for_each(|c| *c = false);
                     }
                     ui.separator();
-                    ui.checkbox(&mut self.junk_permanent, "Delete permanently")
-                        .on_hover_text("Junk is rebuilt automatically, so it is deleted for good by default. Untick to send it to the Recycle Bin instead (frees no space until you empty it).");
+                    ui.checkbox(&mut self.junk_permanent, tr("Delete permanently"))
+                        .on_hover_text(tr("Junk is rebuilt automatically, so it is deleted for good by default. Untick to send it to the Recycle Bin instead (frees no space until you empty it)."));
                 });
             });
         }
@@ -584,7 +689,7 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, r)| self.show_cat[r.cat as usize])
-            .filter(|(_, r)| q.is_empty() || r.path.to_lowercase().contains(&q) || r.label.to_lowercase().contains(&q))
+            .filter(|(_, r)| q.is_empty() || r.path.to_lowercase().contains(&q) || r.label.text().to_lowercase().contains(&q))
             .map(|(i, _)| i)
             .collect();
         let max = rows.iter().map(|&i| d.recs[i].size).max().unwrap_or(1).max(1);
@@ -600,7 +705,7 @@ impl App {
             .column(Column::initial(250.0).at_least(120.0).clip(true))
             .column(Column::remainder().at_least(150.0).clip(true))
             .header(22.0, |mut h| {
-                for t in ["", "Priority", "Size", "", "What it is", "Location"] {
+                for t in ["", tr("Priority"), tr("Size"), "", tr("What it is"), tr("Location")] {
                     h.col(|ui| {
                         ui.strong(t);
                     });
@@ -614,7 +719,7 @@ impl App {
                     row.col(|ui| {
                         if bulk_cleanable(r) {
                             if let Some(c) = self.checked.get_mut(i) {
-                                ui.checkbox(c, "").on_hover_text("Include in bulk clean");
+                                ui.checkbox(c, "").on_hover_text(tr("Include in bulk clean"));
                             }
                         }
                     });
@@ -625,7 +730,7 @@ impl App {
                     row.col(|ui| size_bar(ui, r.size as f32 / max as f32, r.cat.color()));
                     row.col(|ui| {
                         truncate(ui);
-                        if ui.selectable_label(sel, &r.label).clicked() {
+                        if ui.selectable_label(sel, r.label.text()).clicked() {
                             clicked = Some(i);
                         }
                     });
@@ -649,7 +754,7 @@ impl App {
         let mut segs: Vec<String> = Vec::new();
         let mut path = d.root_path.clone();
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(!self.tree_path.is_empty(), egui::Button::new("Up")).clicked() {
+            if ui.add_enabled(!self.tree_path.is_empty(), egui::Button::new(tr("Up"))).clicked() {
                 nav = Some(self.tree_path[..self.tree_path.len() - 1].to_vec());
             }
             ui.separator();
@@ -669,7 +774,7 @@ impl App {
         });
         let node = scanner::node_at(&d.root, &self.tree_path);
         ui.label(
-            RichText::new(format!("{}  -  {} in {} files. Double-click a folder to open it.", path, fmt_size(node.size), node.files)).weak(),
+            RichText::new(trf("{0}  -  {1} in {2} files. Double-click a folder to open it.", &[&path, &fmt_size(node.size), &node.files])).weak(),
         );
         ui.add_space(4.0);
 
@@ -687,7 +792,7 @@ impl App {
             .column(Column::exact(90.0))
             .column(Column::remainder().at_least(150.0).clip(true))
             .header(22.0, |mut h| {
-                for t in ["Name", "Size", "Share of folder", "Files", "Priority"] {
+                for t in [tr("Name"), tr("Size"), tr("Share of folder"), tr("Files"), tr("Priority")] {
                     h.col(|ui| {
                         ui.strong(t);
                     });
@@ -698,7 +803,7 @@ impl App {
                     let i = row.index();
                     let Some(c) = node.children.get(i) else {
                         row.col(|ui| {
-                            ui.label(RichText::new("(files directly in this folder)").italics().weak());
+                            ui.label(RichText::new(tr("(files directly in this folder)")).italics().weak());
                         });
                         row.col(|ui| {
                             ui.label(RichText::new(fmt_size(own)).monospace());
@@ -714,10 +819,11 @@ impl App {
                     let color = m.as_ref().map_or(Color32::GRAY, |m| m.cat.color());
                     row.col(|ui| {
                         truncate(ui);
-                        let mut text = RichText::new(format!("[dir] {}", c.name));
-                        if c.denied {
-                            text = RichText::new(format!("[locked] {}", c.name)).weak();
-                        }
+                        let text = if c.denied {
+                            RichText::new(trf("[locked] {0}", &[&c.name])).weak()
+                        } else {
+                            RichText::new(trf("[dir] {0}", &[&c.name]))
+                        };
                         let r = ui.selectable_label(self.sel_tree == Some(i), text);
                         if r.double_clicked() && !c.children.is_empty() {
                             let mut p = self.tree_path.clone();
@@ -742,7 +848,7 @@ impl App {
                         match &m {
                             Some(m) => {
                                 badge(ui, m.cat);
-                                ui.label(RichText::new(&m.label).weak());
+                                ui.label(RichText::new(m.label.text()).weak());
                             }
                             None => {
                                 ui.label(RichText::new("-").weak());
@@ -762,7 +868,7 @@ impl App {
 
     fn files_view(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         let d = self.data.as_ref()?;
-        ui.label(RichText::new(format!("Files of {} or more, largest first.", fmt_size(scanner::BIG_FILE_MIN))).weak());
+        ui.label(RichText::new(trf("Files of {0} or more, largest first.", &[&fmt_size(scanner::BIG_FILE_MIN)])).weak());
         ui.add_space(4.0);
         let rows: Vec<usize> = (0..d.files.len()).filter(|&i| self.show_cat[d.files[i].cat as usize]).collect();
         let max = d.files.first().map_or(1, |f| f.size).max(1);
@@ -776,7 +882,7 @@ impl App {
             .column(Column::exact(110.0))
             .column(Column::remainder().at_least(200.0).clip(true))
             .header(22.0, |mut h| {
-                for t in ["Priority", "Size", "", "File"] {
+                for t in [tr("Priority"), tr("Size"), "", tr("File")] {
                     h.col(|ui| {
                         ui.strong(t);
                     });
@@ -824,74 +930,74 @@ impl App {
     fn rec_details(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         let d = self.data.as_ref()?;
         let Some(i) = self.sel_rec else {
-            ui.heading("Details");
-            ui.label("Select an item in the list to see what it is and what you can do with it.");
+            ui.heading(tr("Details"));
+            ui.label(tr("Select an item in the list to see what it is and what you can do with it."));
             ui.add_space(10.0);
             legend(ui);
             return None;
         };
         let r = &d.recs[i];
         let mut act = None;
-        ui.heading(&r.label);
+        ui.heading(r.label.text());
         category_header(ui, r.cat);
         ui.add_space(6.0);
         ui.label(RichText::new(fmt_size(r.size)).size(22.0).strong());
         if r.full > r.size {
-            ui.label(RichText::new(format!("Whole folder is {}; items inside it are listed separately.", fmt_size(r.full))).weak());
+            ui.label(RichText::new(trf("Whole folder is {0}; items inside it are listed separately.", &[&fmt_size(r.full)])).weak());
         }
         ui.label(RichText::new(&r.path).monospace());
         ui.separator();
-        ui.label(&r.note);
+        ui.label(tr(r.note));
         let entry = r.uninstall.and_then(|u| self.uninstall.get(u));
         if let Some(e) = entry {
-            ui.label(RichText::new(format!("Registered program: {}", e.name)).weak());
+            ui.label(RichText::new(trf("Registered program: {0}", &[&e.name])).weak());
         }
         ui.separator();
-        ui.label(RichText::new("Actions").strong());
-        if ui.button("Open in Explorer").clicked() {
+        ui.label(RichText::new(tr("Actions")).strong());
+        if ui.button(tr("Open in Explorer")).clicked() {
             act = Some(Action::Explorer(r.path.clone(), false));
         }
         match (r.cat, r.special) {
             (Category::Junk, Special::None) => {
-                ui.checkbox(&mut self.junk_permanent, "Delete permanently (frees space right away)");
+                ui.checkbox(&mut self.junk_permanent, tr("Delete permanently (frees space right away)"));
                 if !self.junk_permanent {
-                    ui.label(RichText::new("Items go to the Recycle Bin; the space is freed when you empty it.").small().weak());
+                    ui.label(RichText::new(tr("Items go to the Recycle Bin; the space is freed when you empty it.")).small().weak());
                 }
-                if ui.add_enabled(!self.busy, egui::Button::new(RichText::new("Clean contents...").color(r.cat.color()))).clicked() {
+                if ui.add_enabled(!self.busy, egui::Button::new(RichText::new(tr("Clean contents...")).color(r.cat.color()))).clicked() {
                     act = Some(Action::Ask(Pending::Clean(i)));
                 }
             }
             (_, Special::EmptyRecycleBin) => {
-                if ui.add_enabled(!self.busy, egui::Button::new(RichText::new("Empty Recycle Bin...").color(r.cat.color()))).clicked() {
+                if ui.add_enabled(!self.busy, egui::Button::new(RichText::new(tr("Empty Recycle Bin...")).color(r.cat.color()))).clicked() {
                     act = Some(Action::Ask(Pending::EmptyBin(i)));
                 }
             }
             (_, Special::DiskCleanup) => {
-                if ui.button("Open Disk Cleanup").clicked() {
+                if ui.button(tr("Open Disk Cleanup")).clicked() {
                     act = Some(Action::DiskCleanup);
                 }
-                ui.label(RichText::new("In Disk Cleanup, click 'Clean up system files' and tick the matching entry.").small().weak());
+                ui.label(RichText::new(tr("In Disk Cleanup, click 'Clean up system files' and tick the matching entry.")).small().weak());
             }
             (Category::NonEssential | Category::OtherProgram, _) => match entry {
                 Some(e) => {
-                    if ui.button(RichText::new(format!("Uninstall {}...", e.name)).color(r.cat.color())).clicked() {
+                    if ui.button(RichText::new(trf("Uninstall {0}...", &[&e.name])).color(r.cat.color())).clicked() {
                         act = Some(Action::Ask(Pending::Uninstall(i)));
                     }
                 }
                 None => {
-                    if ui.button("Open Installed apps (Settings)").clicked() {
+                    if ui.button(tr("Open Installed apps (Settings)")).clicked() {
                         act = Some(Action::InstalledApps);
                     }
                 }
             },
             (Category::Personal, _) => {
-                ui.label(RichText::new("Personal files are never deleted in bulk. Open the folder and decide yourself.").weak());
+                ui.label(RichText::new(tr("Personal files are never deleted in bulk. Open the folder and decide yourself.")).weak());
             }
             (Category::System, _) => {
-                ui.label(RichText::new("Don't delete this manually.").color(Color32::from_rgb(230, 90, 80)));
+                ui.label(RichText::new(tr("Don't delete this manually.")).color(Color32::from_rgb(220, 70, 60)));
             }
         }
-        if ui.button("Show in folder explorer").clicked() {
+        if ui.button(tr("Show in folder explorer")).clicked() {
             act = Some(Action::ShowInTree(r.path.clone()));
         }
         act
@@ -915,26 +1021,26 @@ impl App {
         ui.heading(if idx.is_empty() { d.root_path.as_str() } else { node.name.as_str() });
         if let Some(m) = &m {
             category_header(ui, m.cat);
-            ui.label(RichText::new(&m.label).strong());
+            ui.label(RichText::new(m.label.text()).strong());
         }
         ui.add_space(6.0);
         ui.label(RichText::new(fmt_size(node.size)).size(22.0).strong());
-        ui.label(format!("{} files, {} subfolders", node.files, node.children.len()));
+        ui.label(trf("{0} files, {1} subfolders", &[&node.files, &node.children.len()]));
         if node.denied {
-            ui.label(RichText::new("This folder couldn't be read (access denied). Run as administrator to include it.").color(Color32::from_rgb(230, 90, 80)));
+            ui.label(RichText::new(tr("This folder couldn't be read (access denied). Run as administrator to include it.")).color(Color32::from_rgb(220, 70, 60)));
         }
         ui.label(RichText::new(&path).monospace());
         if let Some(m) = &m {
             ui.separator();
-            ui.label(&m.note);
+            ui.label(tr(m.note));
         }
         ui.separator();
-        if ui.button("Open in Explorer").clicked() {
+        if ui.button(tr("Open in Explorer")).clicked() {
             act = Some(Action::Explorer(path.clone(), false));
         }
         let lower = path.to_lowercase();
         if let Some(ri) = d.recs.iter().position(|r| r.path.to_lowercase() == lower) {
-            if ui.button("Show in cleanup list").clicked() {
+            if ui.button(tr("Show in cleanup list")).clicked() {
                 act = Some(Action::ShowInList(ri));
             }
         }
@@ -944,8 +1050,8 @@ impl App {
     fn file_details(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         let d = self.data.as_ref()?;
         let Some(i) = self.sel_file else {
-            ui.heading("Details");
-            ui.label("Select a file to see details.");
+            ui.heading(tr("Details"));
+            ui.label(tr("Select a file to see details."));
             return None;
         };
         let f = &d.files[i];
@@ -956,17 +1062,17 @@ impl App {
         ui.label(RichText::new(fmt_size(f.size)).size(22.0).strong());
         ui.label(RichText::new(&f.path).monospace());
         ui.separator();
-        ui.label(&f.note);
+        ui.label(f.note_text());
         ui.separator();
-        if ui.button("Show in Explorer").clicked() {
+        if ui.button(tr("Show in Explorer")).clicked() {
             act = Some(Action::Explorer(f.path.clone(), true));
         }
         if f.cat != Category::System {
-            ui.checkbox(&mut self.file_permanent, "Delete permanently (frees space right away)");
+            ui.checkbox(&mut self.file_permanent, tr("Delete permanently (frees space right away)"));
             if !self.file_permanent {
-                ui.label(RichText::new("The file goes to the Recycle Bin; the space is freed when you empty it.").small().weak());
+                ui.label(RichText::new(tr("The file goes to the Recycle Bin; the space is freed when you empty it.")).small().weak());
             }
-            if ui.add_enabled(!self.busy, egui::Button::new("Delete file...")).clicked() {
+            if ui.add_enabled(!self.busy, egui::Button::new(tr("Delete file..."))).clicked() {
                 act = Some(Action::Ask(Pending::DeleteFile(i)));
             }
         }
@@ -976,42 +1082,53 @@ impl App {
     fn confirm_window(&mut self, ctx: &egui::Context) {
         let (Some(p), Some(d)) = (&self.pending, &self.data) else { return };
         let how_of = |permanent: bool| {
-            if permanent { "PERMANENTLY deleted. This cannot be undone." } else { "moved to the Recycle Bin." }
+            if permanent {
+                tr("PERMANENTLY deleted. This cannot be undone.")
+            } else {
+                tr("moved to the Recycle Bin.")
+            }
         };
         let how = how_of(self.junk_permanent);
         let (title, text, ok) = match p {
             Pending::Clean(i) => {
                 let r = &d.recs[*i];
                 (
-                    "Clean folder contents?",
-                    format!("Everything inside\n{}\n({}) will be {}\nThe folder itself is kept. Files in use are skipped.", r.path, fmt_size(r.size), how),
-                    "Clean",
+                    tr("Clean folder contents?"),
+                    trf("Everything inside\n{0}\n({1}) will be {2}\nThe folder itself is kept. Files in use are skipped.", &[&r.path, &fmt_size(r.size), &how]),
+                    tr("Clean"),
                 )
             }
             Pending::CleanMany(v) => {
                 let total: u64 = v.iter().map(|&i| d.recs[i].size).sum();
-                let mut list: String = v.iter().take(8).map(|&i| format!("  - {} ({})\n", d.recs[i].label, fmt_size(d.recs[i].size))).collect();
+                let mut list: String = v.iter().take(8).map(|&i| format!("  - {} ({})\n", d.recs[i].label.text(), fmt_size(d.recs[i].size))).collect();
                 if v.len() > 8 {
-                    list += &format!("  ... and {} more\n", v.len() - 8);
+                    list += &trf("  ... and {0} more\n", &[&(v.len() - 8)]);
                 }
                 (
-                    "Clean selected junk?",
-                    format!("The contents of {} junk folders ({}) will be {}\n\n{}\nThe folders themselves are kept. Files in use are skipped.", v.len(), fmt_size(total), how, list),
-                    "Clean all",
+                    tr("Clean selected junk?"),
+                    trf(
+                        "The contents of {0} junk folders ({1}) will be {2}\n\n{3}\nThe folders themselves are kept. Files in use are skipped.",
+                        &[&v.len(), &fmt_size(total), &how, &list],
+                    ),
+                    tr("Clean all"),
                 )
             }
             Pending::EmptyBin(i) => (
-                "Empty the Recycle Bin?",
-                format!("All items in the Recycle Bin on {} ({}) will be permanently deleted. This cannot be undone.", d.root_path, fmt_size(d.recs[*i].size)),
-                "Empty Recycle Bin",
+                tr("Empty the Recycle Bin?"),
+                trf("All items in the Recycle Bin on {0} ({1}) will be permanently deleted. This cannot be undone.", &[&d.root_path, &fmt_size(d.recs[*i].size)]),
+                tr("Empty Recycle Bin"),
             ),
             Pending::Uninstall(i) => {
-                let name = d.recs[*i].uninstall.and_then(|u| self.uninstall.get(u)).map_or("this program", |e| e.name.as_str());
-                ("Uninstall program?", format!("This starts the official uninstaller of\n{name}\nFollow its steps to remove the program."), "Start uninstaller")
+                let name = d.recs[*i].uninstall.and_then(|u| self.uninstall.get(u)).map_or(tr("this program"), |e| e.name.as_str());
+                (
+                    tr("Uninstall program?"),
+                    trf("This starts the official uninstaller of\n{0}\nFollow its steps to remove the program.", &[&name]),
+                    tr("Start uninstaller"),
+                )
             }
             Pending::DeleteFile(i) => {
                 let f = &d.files[*i];
-                ("Delete file?", format!("{}\n({}) will be {}", f.path, fmt_size(f.size), how_of(self.file_permanent)), "Delete")
+                (tr("Delete file?"), trf("{0}\n({1}) will be {2}", &[&f.path, &fmt_size(f.size), &how_of(self.file_permanent)]), tr("Delete"))
             }
         };
         let mut decision = None;
@@ -1024,10 +1141,10 @@ impl App {
                 ui.label(text);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button(RichText::new(ok).strong().color(Color32::from_rgb(240, 120, 90))).clicked() {
+                    if ui.button(RichText::new(ok).strong().color(Color32::from_rgb(220, 90, 60))).clicked() {
                         decision = Some(true);
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tr("Cancel")).clicked() {
                         decision = Some(false);
                     }
                 });
@@ -1046,6 +1163,7 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        rules::set_light(!ctx.style().visuals.dark_mode);
         self.poll();
         if std::mem::take(&mut self.autoscan) {
             self.start_scan(ctx);
@@ -1079,7 +1197,7 @@ fn badge(ui: &mut egui::Ui, cat: Category) {
 }
 
 fn category_header(ui: &mut egui::Ui, cat: Category) {
-    ui.label(RichText::new(format!("Priority {} - {}", cat.priority(), cat.name())).color(cat.color()).strong());
+    ui.label(RichText::new(trf("Priority {0} - {1}", &[&cat.priority(), &cat.name()])).color(cat.color()).strong());
     ui.label(RichText::new(cat.description()).weak());
 }
 
@@ -1093,7 +1211,7 @@ fn size_bar(ui: &mut egui::Ui, frac: f32, color: Color32) {
 }
 
 fn legend(ui: &mut egui::Ui) {
-    ui.label(RichText::new("Priority levels").strong());
+    ui.label(RichText::new(tr("Priority levels")).strong());
     for cat in Category::ALL {
         ui.label(RichText::new(format!("P{} {} - {}", cat.priority(), cat.short(), cat.name())).color(cat.color()));
         ui.label(RichText::new(cat.description()).small().weak());

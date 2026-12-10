@@ -90,6 +90,15 @@ pub fn list_drives() -> Vec<String> {
         .collect()
 }
 
+/// True if Windows' display language is Simplified Chinese (zh-CN or zh-SG).
+pub fn system_lang_is_simplified_chinese() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetUserDefaultUILanguage() -> u16;
+    }
+    matches!(unsafe { GetUserDefaultUILanguage() }, 0x0804 | 0x1004)
+}
+
 pub fn is_admin() -> bool {
     unsafe { IsUserAnAdmin() != 0 }
 }

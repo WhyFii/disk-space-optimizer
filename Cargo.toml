@@ -1,6 +1,6 @@
 [package]
 name = "disk-space-optimizer"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Scans a Windows drive, finds the folders eating your storage and ranks what is safest to delete."
 

@@ -13,7 +13,7 @@
 &nbsp;
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=for-the-badge)](LICENSE)
 
-No install · No account · No ads · No telemetry · One ~5 MB exe
+No install · No account · No ads · No telemetry · One ~5 MB exe · English & 简体中文 · Light & dark mode
 
 ![Disk Space Optimizer screenshot](docs/screenshot.png)
 
@@ -44,6 +44,8 @@ On the first test machine it found **14 GB of pure junk** and **6.7 GB of unused
 | 🧾 **Proper uninstalls** | Programs are removed with their **official uninstaller**, never by deleting folders. |
 | 🔍 **Explore everything** | Drill-down folder explorer with size bars, plus a list of every file over 100 MB. |
 | 🪶 **Portable** | One exe. Run it from anywhere, even a USB stick. |
+| 🌏 **Speaks your language** | English and Simplified Chinese (简体中文), picked automatically from Windows. Chinese, Japanese and Korean folder names display correctly. |
+| 🌗 **Light or dark** | Follows your Windows theme, or pick Light/Dark yourself. |
 
 ## 🚦 The priority system
 
@@ -105,6 +107,8 @@ cargo test --release -- --include-ignored --nocapture
 | `src/main.rs` | The UI (egui) |
 
 ## 🤝 Contributing
+
+🌐 **Translations welcome!** All UI text lives in [`src/i18n.rs`](src/i18n.rs). Fix a Chinese string or add a new language there, and a test makes sure nothing is left untranslated.
 
 Found a big junk folder the app doesn't recognise? **That's the most useful contribution there is.** Add a one-line rule to [`src/rules.rs`](src/rules.rs):
 
