@@ -48,6 +48,7 @@ On the first test machine it found **14 GB of pure junk** and **6.7 GB of unused
 | 🪶 **Portable** | One exe. Run it from anywhere, even a USB stick. |
 | 🌏 **Speaks your language** | English, Simplified Chinese (简体中文) and Indonesian (Bahasa Indonesia), picked automatically from Windows. Chinese, Japanese and Korean folder names display correctly. |
 | 🌗 **Light or dark** | Follows your Windows theme, or pick Light/Dark yourself. |
+| 🔔 **Tells you about updates** | Checks GitHub once a day for a new release and shows a green **Update available** button. It only asks for the latest version number, and you can turn it off under **About**. |
 
 ## 🚦 The priority system
 
@@ -106,6 +107,7 @@ cargo test --release -- --include-ignored --nocapture
 | `src/rules.rs` | **The brain:** all classification rules. Easy to extend. |
 | `src/analysis.rs` | Turns the folder tree into a prioritised to-do list |
 | `src/winutil.rs` | Windows bits: Recycle Bin, uninstall registry, disk info |
+| `src/update.rs` | Daily update check against the latest GitHub release |
 | `src/main.rs` | The UI (egui), including the treemap |
 | `src/i18n.rs` | Translation layer; `src/i18n_id.rs` holds Bahasa Indonesia |
 | `build.rs`, `assets/` | App icon and version info (`assets/make_icon.py` redraws the icon) |

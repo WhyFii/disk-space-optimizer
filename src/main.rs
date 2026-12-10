@@ -9,6 +9,7 @@ mod winutil;
 
 #[cfg(test)]
 mod tests;
+mod update;
 
 use analysis::{fmt_size, rel_segs, FileRec, Rec};
 use eframe::egui::{self, Align, Align2, Color32, Layout, RichText, ThemePreference};
@@ -44,12 +45,18 @@ fn main() -> eframe::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Settings (theme + language), stored in %APPDATA%\DiskSpaceOptimizer\settings.ini
+// Settings (theme, language, update check), stored in %APPDATA%\DiskSpaceOptimizer\settings.ini
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Settings {
     theme: ThemePreference,
     lang: Lang,
+    /// Check GitHub for a new release once a day.
+    auto_update: bool,
+    /// Unix time of the last successful update check.
+    update_checked: u64,
+    /// Newest release tag seen by the last check (shown until installed).
+    update_latest: String,
 }
 
 impl Settings {
@@ -59,7 +66,13 @@ impl Settings {
 
     fn load() -> Self {
         let default_lang = Lang::from_windows_langid(winutil::system_ui_langid()).unwrap_or(Lang::En);
-        let mut s = Settings { theme: ThemePreference::System, lang: default_lang };
+        let mut s = Settings {
+            theme: ThemePreference::System,
+            lang: default_lang,
+            auto_update: true,
+            update_checked: 0,
+            update_latest: String::new(),
+        };
         let text = Self::path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
         for line in text.lines() {
             match line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) {
@@ -67,6 +80,9 @@ impl Settings {
                 Some(("theme", "dark")) => s.theme = ThemePreference::Dark,
                 Some(("theme", "system")) => s.theme = ThemePreference::System,
                 Some(("lang", code)) => s.lang = Lang::from_code(code).unwrap_or(s.lang),
+                Some(("auto_update", v)) => s.auto_update = v != "0",
+                Some(("update_checked", v)) => s.update_checked = v.parse().unwrap_or(0),
+                Some(("update_latest", v)) => s.update_latest = v.to_string(),
                 _ => {}
             }
         }
@@ -83,7 +99,14 @@ impl Settings {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(p, format!("theme={theme}\nlang={}\n", self.lang.code()));
+        let text = format!(
+            "theme={theme}\nlang={}\nauto_update={}\nupdate_checked={}\nupdate_latest={}\n",
+            self.lang.code(),
+            u8::from(self.auto_update),
+            self.update_checked,
+            self.update_latest
+        );
+        let _ = std::fs::write(p, text);
     }
 }
 
@@ -125,6 +148,8 @@ enum Msg {
     Cleaned { results: Vec<(String, CleanReport, DirNode)>, permanent: bool, bin: bool },
     FileDeleted { path: String, size: u64, result: Result<(), String>, permanent: bool },
     Uninstall(Vec<UninstallEntry>),
+    /// Latest release tag from GitHub; `manual` when the user clicked the button.
+    Update { result: Result<String, String>, manual: bool },
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -188,6 +213,10 @@ struct App {
     status: String,
     /// Start a scan on the first frame (`--scan` command-line flag).
     autoscan: bool,
+    update_checking: bool,
+    /// When the last automatic check was attempted (successful or not).
+    update_attempt: Option<Instant>,
+    show_about: bool,
 }
 
 impl App {
@@ -233,7 +262,47 @@ impl App {
             busy: false,
             status: String::new(),
             autoscan: args.iter().any(|a| a == "--scan"),
+            update_checking: false,
+            update_attempt: None,
+            show_about: false,
         }
+    }
+
+    /// Asks GitHub for the latest release in the background.
+    fn check_update(&mut self, ctx: &egui::Context, manual: bool) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        if !manual {
+            self.update_attempt = Some(Instant::now());
+        }
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Update { result: update::fetch_latest_tag(), manual });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Runs the automatic check once a day; after a failure (e.g. offline)
+    /// it retries at most once an hour while the app stays open.
+    fn auto_update_check(&mut self, ctx: &egui::Context) {
+        if !self.settings.auto_update {
+            return;
+        }
+        let due = update::now_secs().saturating_sub(self.settings.update_checked) >= update::CHECK_INTERVAL_SECS;
+        let retry_ok = self.update_attempt.map_or(true, |t| t.elapsed() >= Duration::from_secs(3600));
+        if due && retry_ok {
+            self.check_update(ctx, false);
+        }
+        // Wake up now and then so a long-running window still checks daily.
+        ctx.request_repaint_after(Duration::from_secs(3600));
+    }
+
+    /// The newest release tag if it is newer than this build.
+    fn update_available(&self) -> Option<&str> {
+        let tag = self.settings.update_latest.as_str();
+        (!tag.is_empty() && update::is_newer(tag, update::current_version())).then_some(tag)
     }
 
     fn start_scan(&mut self, ctx: &egui::Context) {
@@ -288,6 +357,24 @@ impl App {
                 Msg::Uninstall(list) => {
                     self.uninstall = list;
                     self.attach_uninstall();
+                }
+                Msg::Update { result, manual } => {
+                    self.update_checking = false;
+                    match result {
+                        Ok(tag) => {
+                            self.settings.update_checked = update::now_secs();
+                            self.settings.update_latest = tag;
+                            self.settings.save();
+                            if manual {
+                                self.status = match self.update_available() {
+                                    Some(tag) => trf("Version {0} is available. Click \"Update available\" to download it.", &[&tag]),
+                                    None => trf("You have the latest version ({0}).", &[&update::current_version()]),
+                                };
+                            }
+                        }
+                        Err(e) if manual => self.status = trf("Could not check for updates: {0}", &[&e]),
+                        Err(_) => {}
+                    }
                 }
                 Msg::Scan(out) => {
                     self.scanning = false;
@@ -498,9 +585,14 @@ impl App {
     fn top_panel(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(6.0);
+            // Narrow windows drop the heading (the title bar already shows it)
+            // and the picker labels, so the right-hand controls never overlap.
+            let compact = ctx.screen_rect().width() < 1200.0;
             ui.horizontal(|ui| {
-                ui.heading(RichText::new(tr("Disk Space Optimizer")).strong());
-                ui.separator();
+                if !compact {
+                    ui.heading(RichText::new(tr("Disk Space Optimizer")).strong());
+                    ui.separator();
+                }
                 ui.label(tr("Drive:"));
                 let before = self.drive.clone();
                 ui.add_enabled_ui(!self.scanning, |ui| {
@@ -526,6 +618,11 @@ impl App {
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button(tr("About")).clicked() {
+                        self.show_about = !self.show_about;
+                    }
+                    self.update_button(ui);
+                    ui.separator();
                     if self.admin {
                         ui.label(RichText::new(tr("Running as administrator")).color(Category::Junk.color()));
                     } else if ui
@@ -540,7 +637,7 @@ impl App {
                         }
                     }
                     ui.separator();
-                    self.settings_pickers(ui, ctx);
+                    self.settings_pickers(ui, ctx, compact);
                 });
             });
 
@@ -590,26 +687,99 @@ impl App {
         });
     }
 
+    /// Top-bar update indicator: a green button when a newer release exists,
+    /// a spinner while checking, nothing otherwise ("Check for updates" is in About).
+    fn update_button(&mut self, ui: &mut egui::Ui) {
+        if let Some(tag) = self.update_available().map(str::to_string) {
+            let btn = egui::Button::new(RichText::new(tr("Update available")).strong().color(Color32::WHITE)).fill(Color32::from_rgb(46, 160, 67));
+            if ui.add(btn).on_hover_text(trf("Version {0} is out (you have {1}). Click to open the download page.", &[&tag, &update::current_version()])).clicked() {
+                winutil::open_url(&update::release_url(&tag));
+            }
+        } else if self.update_checking {
+            ui.spinner().on_hover_text(tr("Checking for updates..."));
+        }
+    }
+
+    fn about_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_about;
+        egui::Window::new(tr("About"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.vertical_centered(|ui| {
+                    ui.heading(RichText::new(tr("Disk Space Optimizer")).strong());
+                    ui.label(trf("Version {0}", &[&update::current_version()]));
+                });
+                ui.add_space(8.0);
+                ui.label(tr("A tiny, fast Windows app that scans your drive, finds what is eating your storage and tells you what is safe to delete. Junk first."));
+                ui.add_space(6.0);
+                ui.label(tr("Free and open source (MIT license). No install, no account, no ads, no telemetry."));
+                ui.label(tr("Made by FayFuhrer with Rust and egui."));
+                ui.add_space(8.0);
+                let links = [
+                    (tr("GitHub repository"), update::REPO_URL.to_string()),
+                    (tr("All releases"), format!("{}/releases", update::REPO_URL)),
+                    (tr("Report a problem or suggest a rule"), format!("{}/issues", update::REPO_URL)),
+                ];
+                for (text, url) in links {
+                    if ui.link(text).on_hover_text(&url).clicked() {
+                        winutil::open_url(&url);
+                    }
+                }
+                ui.add_space(8.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if self.update_checking {
+                        ui.spinner();
+                        ui.label(tr("Checking for updates..."));
+                    } else if ui.button(tr("Check for updates")).clicked() {
+                        self.check_update(ctx, true);
+                    }
+                });
+                if ui.checkbox(&mut self.settings.auto_update, tr("Check for updates once a day")).changed() {
+                    self.settings.save();
+                }
+                ui.label(RichText::new(tr("The check only asks GitHub for the latest version number. Nothing about you or your files is sent.")).small().weak());
+                if self.settings.update_checked > 0 {
+                    let mins = update::now_secs().saturating_sub(self.settings.update_checked) / 60;
+                    let ago = if mins < 60 { trf("{0} min ago", &[&mins]) } else { trf("{0} h ago", &[&(mins / 60)]) };
+                    ui.label(RichText::new(trf("Last checked: {0}", &[&ago])).small().weak());
+                }
+            });
+        self.show_about = open;
+    }
+
     /// Language and theme pickers (laid out right-to-left).
-    fn settings_pickers(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn settings_pickers(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, compact: bool) {
         let before = (self.settings.theme, self.settings.lang);
-        egui::ComboBox::from_id_salt("lang").selected_text(self.settings.lang.native_name()).show_ui(ui, |ui| {
+        let r = egui::ComboBox::from_id_salt("lang").selected_text(self.settings.lang.native_name()).show_ui(ui, |ui| {
             for l in Lang::ALL {
                 ui.selectable_value(&mut self.settings.lang, l, l.native_name());
             }
         });
-        ui.label(tr("Language:"));
+        if compact {
+            r.response.on_hover_text(tr("Language:"));
+        } else {
+            ui.label(tr("Language:"));
+        }
         let theme_name = |t: ThemePreference| match t {
             ThemePreference::System => tr("System"),
             ThemePreference::Light => tr("Light"),
             ThemePreference::Dark => tr("Dark"),
         };
-        egui::ComboBox::from_id_salt("theme").selected_text(theme_name(self.settings.theme)).show_ui(ui, |ui| {
+        let r = egui::ComboBox::from_id_salt("theme").selected_text(theme_name(self.settings.theme)).show_ui(ui, |ui| {
             for t in [ThemePreference::System, ThemePreference::Light, ThemePreference::Dark] {
                 ui.selectable_value(&mut self.settings.theme, t, theme_name(t));
             }
         });
-        ui.label(tr("Theme:"));
+        if compact {
+            r.response.on_hover_text(tr("Theme:"));
+        } else {
+            ui.label(tr("Theme:"));
+        }
         if (self.settings.theme, self.settings.lang) != before {
             ctx.set_theme(self.settings.theme);
             i18n::set_lang(self.settings.lang);
@@ -1230,6 +1400,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         rules::set_light(!ctx.style().visuals.dark_mode);
         self.poll();
+        self.auto_update_check(ctx);
         if std::mem::take(&mut self.autoscan) {
             self.start_scan(ctx);
         }
@@ -1243,6 +1414,7 @@ impl eframe::App for App {
             self.apply(a);
         }
         self.confirm_window(ctx);
+        self.about_window(ctx);
     }
 }
 

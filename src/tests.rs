@@ -204,3 +204,34 @@ fn steam_app_id_is_read_from_the_library_manifest() {
     assert_eq!(steam_app_id(d.to_str().unwrap()), None);
     let _ = fs::remove_dir_all(&d);
 }
+
+#[test]
+fn update_check_compares_versions_numerically() {
+    use crate::update::is_newer;
+    assert!(is_newer("v0.5.0", "0.4.0"));
+    assert!(is_newer("v0.10.0", "0.9.3"));
+    assert!(is_newer("1.0", "0.99.99"));
+    assert!(is_newer("v0.4.1", "0.4"));
+    assert!(!is_newer("v0.4.0", "0.4.0"));
+    assert!(!is_newer("v0.4", "0.4.0"));
+    assert!(!is_newer("v0.3.9", "0.4.0"));
+    assert!(!is_newer("", "0.4.0"));
+}
+
+#[test]
+fn update_check_reads_the_release_tag() {
+    use crate::update::json_string;
+    let reply = r#"{"url":"https://api.github.com/x","html_url":"https://github.com/a/b/releases/tag/v0.5.0","id":1,"tag_name" : "v0.5.0","name":"Disk Space Optimizer v0.5.0"}"#;
+    assert_eq!(json_string(reply, "tag_name").as_deref(), Some("v0.5.0"));
+    assert_eq!(json_string(reply, "missing"), None);
+    assert_eq!(json_string(r#"{"message":"Not Found"}"#, "tag_name"), None);
+}
+
+/// Hits the real GitHub API: `cargo test -- --ignored update_check_live`.
+#[test]
+#[ignore]
+fn update_check_live() {
+    let tag = crate::update::fetch_latest_tag().expect("GitHub check failed");
+    println!("latest release: {tag}");
+    assert!(tag.starts_with('v'));
+}

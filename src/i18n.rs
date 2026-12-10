@@ -423,7 +423,27 @@ static ZH: &[(&str, &str)] = &[
     ("Start uninstaller", "启动卸载程序"),
     ("Delete file?", "删除文件？"),
     ("{0}\n({1}) will be {2}", "{0}\n（{1}）将被{2}"),
-    ("Delete", "删除"),
+    ("Delete", "删除"),    // ---- Updates and About
+    ("About", "关于"),
+    ("Check for updates", "检查更新"),
+    ("Checking for updates...", "正在检查更新..."),
+    ("Update available", "有可用更新"),
+    ("Version {0} is out (you have {1}). Click to open the download page.", "版本 {0} 已发布（你当前是 {1}）。点击打开下载页面。"),
+    ("Version {0} is available. Click \"Update available\" to download it.", "版本 {0} 已可用。点击“有可用更新”进行下载。"),
+    ("You have the latest version ({0}).", "已是最新版本（{0}）。"),
+    ("Could not check for updates: {0}", "无法检查更新：{0}"),
+    ("Version {0}", "版本 {0}"),
+    ("A tiny, fast Windows app that scans your drive, finds what is eating your storage and tells you what is safe to delete. Junk first.", "一个小巧快速的 Windows 应用：扫描你的磁盘，找出占用空间的内容，并告诉你哪些可以安全删除。垃圾优先。"),
+    ("Free and open source (MIT license). No install, no account, no ads, no telemetry.", "免费开源（MIT 许可证）。无需安装，无需账号，无广告，无遥测。"),
+    ("Made by FayFuhrer with Rust and egui.", "由 FayFuhrer 使用 Rust 和 egui 制作。"),
+    ("GitHub repository", "GitHub 仓库"),
+    ("All releases", "所有版本"),
+    ("Report a problem or suggest a rule", "报告问题或建议规则"),
+    ("Check for updates once a day", "每天检查一次更新"),
+    ("The check only asks GitHub for the latest version number. Nothing about you or your files is sent.", "检查只会向 GitHub 查询最新版本号，不会发送任何关于你或你文件的信息。"),
+    ("{0} min ago", "{0} 分钟前"),
+    ("{0} h ago", "{0} 小时前"),
+    ("Last checked: {0}", "上次检查：{0}"),
 ];
 
 #[cfg(test)]
