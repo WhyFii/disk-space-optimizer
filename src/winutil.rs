@@ -111,6 +111,40 @@ pub fn open_in_explorer(path: &str, select: bool) {
     };
 }
 
+/// Opens a URL or protocol link (e.g. `steam://...`) with its registered handler.
+pub fn open_url(url: &str) {
+    let _ = Command::new("rundll32").arg("url.dll,FileProtocolHandler").arg(url).spawn();
+}
+
+/// The Steam app id of a game folder like `...\steamapps\common\Portal 2`,
+/// read from the library's `appmanifest_<id>.acf` whose `installdir` matches.
+pub fn steam_app_id(path: &str) -> Option<u32> {
+    // ASCII lowercase keeps byte offsets identical to `path`.
+    let lower = path.to_ascii_lowercase();
+    let at = lower.find("\\steamapps\\common\\")?;
+    let library = Path::new(&path[..at + "\\steamapps".len()]);
+    let install_dir = path[at + "\\steamapps\\common\\".len()..].split('\\').next()?;
+    if install_dir.is_empty() {
+        return None;
+    }
+    for entry in std::fs::read_dir(library).ok()?.flatten() {
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        let Some(id) = name.strip_prefix("appmanifest_").and_then(|n| n.strip_suffix(".acf")).and_then(|n| n.parse().ok()) else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+        let matches = text.lines().any(|l| {
+            let parts: Vec<&str> = l.split('"').collect();
+            // A line looks like: \t"installdir"\t\t"Portal 2"
+            parts.len() >= 4 && parts[1].eq_ignore_ascii_case("installdir") && parts[3].eq_ignore_ascii_case(install_dir)
+        });
+        if matches {
+            return Some(id);
+        }
+    }
+    None
+}
+
 pub fn open_installed_apps() {
     let _ = Command::new("explorer").arg("ms-settings:appsfeatures").spawn();
 }

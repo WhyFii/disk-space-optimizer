@@ -188,3 +188,19 @@ fn uninstall_matching_picks_the_right_program() {
     // A folder holding several programs is ambiguous: offer nothing.
     assert_eq!(match_uninstall(&e, r"C:\Program Files\Epic Games"), None);
 }
+
+#[test]
+fn steam_app_id_is_read_from_the_library_manifest() {
+    let d = sandbox("steam");
+    let apps = d.join("steamapps");
+    write(&apps.join("common").join("Portal 2").join("portal2.exe"), 10);
+    write(&apps.join("common").join("Other Game").join("x.exe"), 10);
+    fs::write(apps.join("appmanifest_620.acf"), "\"AppState\"\n{\n\t\"appid\"\t\t\"620\"\n\t\"name\"\t\t\"Portal 2\"\n\t\"installdir\"\t\t\"Portal 2\"\n}\n").unwrap();
+    fs::write(apps.join("appmanifest_10.acf"), "\"AppState\"\n{\n\t\"installdir\"\t\t\"Counter-Strike\"\n}\n").unwrap();
+    let game = apps.join("common").join("Portal 2");
+    assert_eq!(steam_app_id(game.to_str().unwrap()), Some(620));
+    assert_eq!(steam_app_id(game.join("bin").to_str().unwrap()), Some(620));
+    assert_eq!(steam_app_id(apps.join("common").join("Other Game").to_str().unwrap()), None);
+    assert_eq!(steam_app_id(d.to_str().unwrap()), None);
+    let _ = fs::remove_dir_all(&d);
+}

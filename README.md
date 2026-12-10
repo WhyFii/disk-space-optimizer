@@ -12,6 +12,7 @@
 [![Made with Rust](https://img.shields.io/badge/Made_with-Rust-orange?style=for-the-badge&logo=rust)](https://www.rust-lang.org/)
 &nbsp;
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=for-the-badge)](LICENSE)
+[![Build](https://img.shields.io/github/actions/workflow/status/FayFuhrer/disk-space-optimizer/build.yml?branch=main&style=for-the-badge&label=build)](https://github.com/FayFuhrer/disk-space-optimizer/actions/workflows/build.yml)
 
 No install · No account · No ads · No telemetry · One ~5 MB exe · English & 简体中文 · Light & dark mode
 
@@ -40,8 +41,9 @@ On the first test machine it found **14 GB of pure junk** and **6.7 GB of unused
 | 🎯 **Prioritised, not just sorted** | Instead of a wall of folder sizes, you get a to-do list: the safest, biggest wins at the top. |
 | 🗑️ **One-click cleanup** | Every junk folder comes pre-ticked. One button cleans them all (**13.7 GB in one go** on the test PC). |
 | 📏 **Honest sizes** | Windows' WinSxS hard links are counted once, so the Windows folder isn't shown several GB bigger than it is. |
-| 🎮 **Finds forgotten games** | Lists every Steam, Epic, Riot, GOG, Ubisoft, EA and Xbox game separately with its size. |
+| 🎮 **Finds forgotten games** | Lists every Steam, Epic, Riot, GOG, Ubisoft, EA and Xbox game separately with its size. Steam games get a button that opens **Steam's own uninstall dialog**. |
 | 🧾 **Proper uninstalls** | Programs are removed with their **official uninstaller**, never by deleting folders. |
+| 🗺️ **See it all at once** | A colour-coded **treemap**: every folder is a block sized by the space it uses, so the space hogs jump out. |
 | 🔍 **Explore everything** | Drill-down folder explorer with size bars, plus a list of every file over 100 MB. |
 | 🪶 **Portable** | One exe. Run it from anywhere, even a USB stick. |
 | 🌏 **Speaks your language** | English and Simplified Chinese (简体中文), picked automatically from Windows. Chinese, Japanese and Korean folder names display correctly. |
@@ -90,7 +92,7 @@ cd disk-space-optimizer
 cargo build --release
 ```
 
-Works with the standard MSVC Rust toolchain. With the GNU toolchain, install MinGW (`winget install BrechtSanders.WinLibs.POSIX.UCRT`) and use `.\build.ps1 -Run`.
+Works with the standard MSVC Rust toolchain (every push is built and tested with it by [GitHub Actions](.github/workflows/build.yml), and each release's exe is built there too). With the GNU toolchain, install MinGW (`winget install BrechtSanders.WinLibs.POSIX.UCRT`) and use `.\build.ps1 -Run`.
 
 Run the tests (the second one does a real scan of `C:`):
 ```powershell
@@ -104,7 +106,9 @@ cargo test --release -- --include-ignored --nocapture
 | `src/rules.rs` | **The brain:** all classification rules. Easy to extend. |
 | `src/analysis.rs` | Turns the folder tree into a prioritised to-do list |
 | `src/winutil.rs` | Windows bits: Recycle Bin, uninstall registry, disk info |
-| `src/main.rs` | The UI (egui) |
+| `src/main.rs` | The UI (egui), including the treemap |
+| `src/i18n.rs` | Translations (English, 简体中文) |
+| `build.rs`, `assets/` | App icon and version info (`assets/make_icon.py` redraws the icon) |
 
 ## 🤝 Contributing
 

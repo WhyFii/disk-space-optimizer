@@ -35,7 +35,8 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title(tr("Disk Space Optimizer"))
             .with_inner_size([1320.0, 820.0])
-            .with_min_inner_size([960.0, 560.0]),
+            .with_min_inner_size([960.0, 560.0])
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default()),
         ..Default::default()
     };
     eframe::run_native("Disk Space Optimizer", options, Box::new(move |cc| Ok(Box::new(App::new(cc, settings)))))
@@ -129,6 +130,7 @@ enum Msg {
 enum Tab {
     Recs,
     Tree,
+    Map,
     Files,
 }
 
@@ -162,6 +164,8 @@ struct App {
     scan_started: Instant,
     data: Option<ScanOutput>,
     uninstall: Vec<UninstallEntry>,
+    /// Steam app id per entry of `data.recs` (None for non-Steam folders).
+    steam_ids: Vec<Option<u32>>,
     tab: Tab,
     sel_rec: Option<usize>,
     sel_file: Option<usize>,
@@ -212,6 +216,7 @@ impl App {
             scan_started: Instant::now(),
             data: None,
             uninstall: Vec::new(),
+            steam_ids: Vec::new(),
             tab: Tab::Recs,
             sel_rec: None,
             sel_file: None,
@@ -302,6 +307,7 @@ impl App {
                     }
                     self.status = s;
                     self.checked = out.recs.iter().map(bulk_cleanable).collect();
+                    self.steam_ids = out.recs.iter().map(|r| winutil::steam_app_id(&r.path)).collect();
                     self.data = Some(*out);
                     self.attach_uninstall();
                     self.disk = winutil::disk_space(&self.drive);
@@ -539,10 +545,7 @@ impl App {
 
             let used = self.disk.map(|(t, f)| t - f).unwrap_or(0);
             if let Some((total, free)) = self.disk {
-                ui.add(
-                    egui::ProgressBar::new(used as f32 / total as f32)
-                        .text(trf("{0} used of {1}  -  {2} free", &[&fmt_size(used), &fmt_size(total), &fmt_size(free)])),
-                );
+                disk_bar(ui, used, total, free);
             }
 
             if self.scanning {
@@ -630,12 +633,14 @@ impl App {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Recs, RichText::new(tr("Cleanup priorities")).strong());
                 ui.selectable_value(&mut self.tab, Tab::Tree, RichText::new(tr("Folder explorer")).strong());
+                ui.selectable_value(&mut self.tab, Tab::Map, RichText::new(tr("Treemap")).strong());
                 ui.selectable_value(&mut self.tab, Tab::Files, RichText::new(tr("Largest files")).strong());
             });
             ui.separator();
             action = match self.tab {
                 Tab::Recs => self.recs_view(ui),
                 Tab::Tree => self.tree_view(ui),
+                Tab::Map => self.map_view(ui),
                 Tab::Files => self.files_view(ui),
             };
         });
@@ -750,28 +755,7 @@ impl App {
 
     fn tree_view(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         let d = self.data.as_ref()?;
-        let mut nav: Option<Vec<usize>> = None;
-        let mut segs: Vec<String> = Vec::new();
-        let mut path = d.root_path.clone();
-        ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(!self.tree_path.is_empty(), egui::Button::new(tr("Up"))).clicked() {
-                nav = Some(self.tree_path[..self.tree_path.len() - 1].to_vec());
-            }
-            ui.separator();
-            if ui.button(&d.root_path).clicked() {
-                nav = Some(Vec::new());
-            }
-            let mut n = &d.root;
-            for (k, &i) in self.tree_path.iter().enumerate() {
-                n = &n.children[i];
-                segs.push(n.name.to_lowercase());
-                path = analysis::join(&path, &n.name);
-                ui.label(">");
-                if ui.button(&n.name).clicked() {
-                    nav = Some(self.tree_path[..=k].to_vec());
-                }
-            }
-        });
+        let (mut nav, mut segs, path) = breadcrumb(ui, d, &self.tree_path);
         let node = scanner::node_at(&d.root, &self.tree_path);
         ui.label(
             RichText::new(trf("{0}  -  {1} in {2} files. Double-click a folder to open it.", &[&path, &fmt_size(node.size), &node.files])).weak(),
@@ -866,6 +850,78 @@ impl App {
         None
     }
 
+    fn map_view(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+        let d = self.data.as_ref()?;
+        let (mut nav, segs, path) = breadcrumb(ui, d, &self.tree_path);
+        let node = scanner::node_at(&d.root, &self.tree_path);
+        ui.label(RichText::new(trf("{0}  -  {1}. Each block is a folder, sized by the space it uses. Click to select, double-click to open.", &[&path, &fmt_size(node.size)])).weak());
+        ui.add_space(4.0);
+
+        let (rect, resp) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click());
+        let painter = ui.painter_at(rect);
+        let dark = ui.visuals().dark_mode;
+        let gap = if dark { Color32::from_gray(20) } else { Color32::WHITE };
+        painter.rect_filled(rect, 0.0, gap);
+        let hover = resp.hover_pos();
+        let mut hovered: Option<(usize, String, u64, Option<rules::Match>)> = None;
+
+        let own = node.own_files_size();
+        let mut items: Vec<(usize, f64)> = node.children.iter().enumerate().filter(|(_, c)| c.size > 0).map(|(i, c)| (i, c.size as f64)).collect();
+        if own > 0 {
+            items.push((usize::MAX, own as f64));
+            items.sort_by(|a, b| b.1.total_cmp(&a.1));
+        }
+        for (ci, r) in squarify(&items, rect.shrink(1.0)) {
+            if r.width() < 1.0 || r.height() < 1.0 {
+                continue;
+            }
+            let block = r.shrink(1.0);
+            if ci == usize::MAX {
+                painter.rect_filled(block, 2.0, Color32::from_gray(if dark { 70 } else { 170 }));
+                map_label(&painter, block, tr("(files directly in this folder)"), own);
+                if hover.is_some_and(|p| block.contains(p)) {
+                    hovered = Some((ci, tr("(files directly in this folder)").to_string(), own, None));
+                }
+                continue;
+            }
+            let c = &node.children[ci];
+            let mut s = segs.clone();
+            s.push(c.name.to_lowercase());
+            let m = rules::effective(&s);
+            paint_block(&painter, c, block, &mut s, Color32::from_gray(120), 0, dark);
+            if self.sel_tree == Some(ci) {
+                painter.rect_stroke(block, 2.0, egui::Stroke::new(3.0_f32, if dark { Color32::WHITE } else { Color32::BLACK }));
+            }
+            if hover.is_some_and(|p| block.contains(p)) {
+                painter.rect_stroke(block, 2.0, egui::Stroke::new(1.5_f32, if dark { Color32::from_gray(230) } else { Color32::from_gray(30) }));
+                hovered = Some((ci, c.name.clone(), c.size, m));
+            }
+        }
+
+        if let Some((ci, name, size, m)) = &hovered {
+            let resp = resp.clone().on_hover_ui_at_pointer(|ui| {
+                ui.strong(name);
+                ui.label(fmt_size(*size));
+                if let Some(m) = m {
+                    ui.label(RichText::new(trf("Priority {0} - {1}", &[&m.cat.priority(), &m.cat.name()])).color(m.cat.color()));
+                    ui.label(m.label.text());
+                }
+            });
+            if resp.double_clicked() && *ci != usize::MAX && !node.children[*ci].children.is_empty() {
+                let mut p = self.tree_path.clone();
+                p.push(*ci);
+                nav = Some(p);
+            } else if resp.clicked() && *ci != usize::MAX {
+                self.sel_tree = Some(*ci);
+            }
+        }
+        if let Some(n) = nav {
+            self.tree_path = n;
+            self.sel_tree = None;
+        }
+        None
+    }
+
     fn files_view(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         let d = self.data.as_ref()?;
         ui.label(RichText::new(trf("Files of {0} or more, largest first.", &[&fmt_size(scanner::BIG_FILE_MIN)])).weak());
@@ -919,7 +975,7 @@ impl App {
                 ui.add_space(6.0);
                 action = match self.tab {
                     Tab::Recs => self.rec_details(ui),
-                    Tab::Tree => self.tree_details(ui),
+                    Tab::Tree | Tab::Map => self.tree_details(ui),
                     Tab::Files => self.file_details(ui),
                 };
             });
@@ -977,6 +1033,14 @@ impl App {
                     act = Some(Action::DiskCleanup);
                 }
                 ui.label(RichText::new(tr("In Disk Cleanup, click 'Clean up system files' and tick the matching entry.")).small().weak());
+            }
+            (Category::NonEssential | Category::OtherProgram, _) if self.steam_ids.get(i).copied().flatten().is_some() => {
+                if ui.button(RichText::new(tr("Uninstall in Steam...")).color(r.cat.color())).clicked() {
+                    if let Some(Some(id)) = self.steam_ids.get(i) {
+                        winutil::open_url(&format!("steam://uninstall/{id}"));
+                    }
+                }
+                ui.label(RichText::new(tr("Opens Steam's own uninstall dialog for this game.")).small().weak());
             }
             (Category::NonEssential | Category::OtherProgram, _) => match entry {
                 Some(e) => {
@@ -1183,6 +1247,140 @@ impl eframe::App for App {
 
 // ---------------------------------------------------------------------------
 
+/// Breadcrumb bar for the folder views. Returns the path the user clicked
+/// (if any), the lowercase segments of the current folder and its full path.
+fn breadcrumb(ui: &mut egui::Ui, d: &ScanOutput, tree_path: &[usize]) -> (Option<Vec<usize>>, Vec<String>, String) {
+    let mut nav = None;
+    let mut segs = Vec::new();
+    let mut path = d.root_path.clone();
+    ui.horizontal_wrapped(|ui| {
+        if ui.add_enabled(!tree_path.is_empty(), egui::Button::new(tr("Up"))).clicked() {
+            nav = Some(tree_path[..tree_path.len() - 1].to_vec());
+        }
+        ui.separator();
+        if ui.button(&d.root_path).clicked() {
+            nav = Some(Vec::new());
+        }
+        let mut n = &d.root;
+        for (k, &i) in tree_path.iter().enumerate() {
+            n = &n.children[i];
+            segs.push(n.name.to_lowercase());
+            path = analysis::join(&path, &n.name);
+            ui.label(">");
+            if ui.button(&n.name).clicked() {
+                nav = Some(tree_path[..=k].to_vec());
+            }
+        }
+    });
+    (nav, segs, path)
+}
+
+/// Squarified treemap layout (Bruls et al.): splits `rect` into one
+/// rectangle per item, area proportional to its value, as square as possible.
+/// `items` must be sorted largest first.
+fn squarify(items: &[(usize, f64)], rect: egui::Rect) -> Vec<(usize, egui::Rect)> {
+    let total: f64 = items.iter().map(|i| i.1).sum();
+    if total <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return Vec::new();
+    }
+    let scale = (rect.width() as f64 * rect.height() as f64) / total;
+    let areas: Vec<f64> = items.iter().map(|i| i.1 * scale).collect();
+    let worst = |row: &[f64], side: f64| {
+        let s: f64 = row.iter().sum();
+        let (mx, mn) = row.iter().fold((0f64, f64::MAX), |(a, b), &x| (a.max(x), b.min(x)));
+        (side * side * mx / (s * s)).max(s * s / (side * side * mn))
+    };
+    let mut out = Vec::with_capacity(items.len());
+    let mut r = rect;
+    let mut i = 0;
+    while i < items.len() {
+        let horizontal = r.width() >= r.height(); // lay the row as a column on the left
+        let side = if horizontal { r.height() } else { r.width() } as f64;
+        let mut end = i + 1;
+        let mut best = worst(&areas[i..end], side);
+        while end < items.len() {
+            let w = worst(&areas[i..end + 1], side);
+            if w > best {
+                break;
+            }
+            best = w;
+            end += 1;
+        }
+        let row_sum: f64 = areas[i..end].iter().sum();
+        let thick = (row_sum / side) as f32;
+        let mut pos = if horizontal { r.top() } else { r.left() };
+        for k in i..end {
+            let len = (areas[k] / thick as f64) as f32;
+            let cell = if horizontal {
+                egui::Rect::from_min_size(egui::pos2(r.left(), pos), egui::vec2(thick, len))
+            } else {
+                egui::Rect::from_min_size(egui::pos2(pos, r.top()), egui::vec2(len, thick))
+            };
+            out.push((items[k].0, cell));
+            pos += len;
+        }
+        if horizontal {
+            r.min.x += thick;
+        } else {
+            r.min.y += thick;
+        }
+        i = end;
+    }
+    out
+}
+
+/// Paints one treemap block and, while there is room, its subfolders inside
+/// it (up to 6 levels). Each block takes the colour of its cleanup category,
+/// or of the nearest categorised parent.
+fn paint_block(p: &egui::Painter, n: &DirNode, rect: egui::Rect, segs: &mut Vec<String>, inherited: Color32, depth: u32, dark: bool) {
+    let color = rules::effective(segs).map_or(inherited, |m| m.cat.color());
+    let nest = depth < 6 && !n.children.is_empty() && rect.width() > 16.0 && rect.height() > 16.0;
+    if !nest {
+        p.rect_filled(rect, 1.0, color.gamma_multiply(if dark { 0.85 } else { 0.9 }));
+        map_label(p, rect, &n.name, n.size);
+        return;
+    }
+    p.rect_filled(rect, 1.0, color.gamma_multiply(if dark { 0.3 } else { 0.45 }));
+    let header = if rect.height() > 40.0 && rect.width() > 50.0 { 17.0 } else { 0.0 };
+    if header > 0.0 {
+        map_label(p, egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), header + 1.0)), &n.name, n.size);
+    }
+    let inner = egui::Rect::from_min_max(rect.min + egui::vec2(2.0, header + 2.0), rect.max - egui::vec2(2.0, 2.0));
+    let mut items: Vec<(usize, f64)> = n.children.iter().enumerate().filter(|(_, c)| c.size > 0).map(|(i, c)| (i, c.size as f64)).collect();
+    let own = n.own_files_size();
+    if own > 0 {
+        items.push((usize::MAX, own as f64));
+        items.sort_by(|a, b| b.1.total_cmp(&a.1));
+    }
+    for (ci, r) in squarify(&items, inner) {
+        let r = r.shrink(0.5);
+        if r.width() < 1.0 || r.height() < 1.0 {
+            continue;
+        }
+        if ci == usize::MAX {
+            p.rect_filled(r, 1.0, color.gamma_multiply(0.55));
+            continue;
+        }
+        let c = &n.children[ci];
+        segs.push(c.name.to_lowercase());
+        paint_block(p, c, r, segs, color, depth + 1, dark);
+        segs.pop();
+    }
+}
+
+/// "name  size" in white with a dark shadow, clipped to the block.
+fn map_label(painter: &egui::Painter, rect: egui::Rect, name: &str, size: u64) {
+    if rect.width() < 40.0 || rect.height() < 16.0 {
+        return;
+    }
+    let p = painter.with_clip_rect(rect.shrink(2.0).intersect(painter.clip_rect()));
+    let pos = rect.min + egui::vec2(4.0, 2.0);
+    let text = format!("{name}  {}", fmt_size(size));
+    let font = egui::FontId::proportional(13.0);
+    p.text(pos + egui::vec2(1.0, 1.0), Align2::LEFT_TOP, &text, font.clone(), Color32::from_black_alpha(200));
+    p.text(pos, Align2::LEFT_TOP, &text, font, Color32::WHITE);
+}
+
 /// Junk folders that can be emptied in one go (not the Recycle Bin or Disk Cleanup items).
 fn bulk_cleanable(r: &Rec) -> bool {
     r.cat == Category::Junk && r.special == Special::None && r.size > 0
@@ -1208,6 +1406,47 @@ fn size_bar(ui: &mut egui::Ui, frac: f32, color: Color32) {
     let mut fill = rect;
     fill.set_width((w * frac.clamp(0.0, 1.0)).max(1.0));
     ui.painter().rect_filled(fill, 3.0, color);
+}
+
+/// The drive usage bar: large text with the used amount in red, the free
+/// amount in green and the total in the main text colour, each outlined so it
+/// stays readable on top of the bar.
+fn disk_bar(ui: &mut egui::Ui, used: u64, total: u64, free: u64) {
+    let dark = ui.visuals().dark_mode;
+    let (base, halo) = if dark { (Color32::WHITE, Color32::BLACK) } else { (Color32::BLACK, Color32::WHITE) };
+    let red = if dark { Color32::from_rgb(255, 90, 80) } else { Color32::from_rgb(200, 25, 25) };
+    let green = if dark { Color32::from_rgb(70, 230, 120) } else { Color32::from_rgb(10, 140, 55) };
+    let font = egui::FontId::proportional(18.0);
+
+    // Split the translated template on its {0}/{1}/{2} placeholders so each
+    // value can get its own colour in any language.
+    let values = [(fmt_size(used), red), (fmt_size(total), base), (fmt_size(free), green)];
+    let mut job = egui::text::LayoutJob::default();
+    let mut rest = tr("{0} used of {1}  -  {2} free");
+    while let Some(start) = rest.find('{') {
+        let idx = rest[start..].find('}').and_then(|end| rest[start + 1..start + end].parse::<usize>().ok().map(|i| (i, start + end + 1)));
+        let Some((i, after)) = idx.filter(|(i, _)| *i < values.len()) else { break };
+        job.append(&rest[..start], 0.0, egui::TextFormat::simple(font.clone(), base));
+        job.append(&values[i].0, 0.0, egui::TextFormat { font_id: font.clone(), color: values[i].1, ..Default::default() });
+        rest = &rest[after..];
+    }
+    job.append(rest, 0.0, egui::TextFormat::simple(font.clone(), base));
+
+    let galley = ui.fonts(|f| f.layout_job(job));
+    let height = galley.size().y + 10.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
+    let painter = ui.painter();
+    let rounding = height / 2.0;
+    painter.rect_filled(rect, rounding, ui.visuals().extreme_bg_color);
+    let mut fill = rect;
+    fill.set_width((rect.width() * used as f32 / total.max(1) as f32).max(height));
+    painter.rect_filled(fill, rounding, ui.visuals().selection.bg_fill);
+
+    let pos = egui::pos2(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0);
+    for (dx, dy) in [(-1.5, 0.0), (1.5, 0.0), (0.0, -1.5), (0.0, 1.5), (-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        painter.galley_with_override_text_color(pos + egui::vec2(dx, dy), galley.clone(), halo);
+    }
+    painter.galley(pos, galley, base);
 }
 
 fn legend(ui: &mut egui::Ui) {

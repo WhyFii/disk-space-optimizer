@@ -1,0 +1,50 @@
+name: Build
+
+# Every push and pull request: run the tests and build the exe with the
+# standard MSVC Rust toolchain. Every published release: build the exe and
+# attach it to that release.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write # needed to attach the exe to a release
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Check the icon and version info are embedded
+        shell: pwsh
+        run: |
+          $v = (Get-Item target/release/disk-space-optimizer.exe).VersionInfo
+          "$($v.ProductName) $($v.FileVersion)"
+          if ($v.ProductName -ne "Disk Space Optimizer") { throw "Version info missing from the exe" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: disk-space-optimizer
+          path: target/release/disk-space-optimizer.exe
+
+      - name: Attach the exe to the release
+        if: github.event_name == 'release'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" target/release/disk-space-optimizer.exe --clobber
