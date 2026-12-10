@@ -2,6 +2,7 @@
 
 mod analysis;
 mod i18n;
+mod i18n_id;
 mod rules;
 mod scanner;
 mod winutil;
@@ -57,7 +58,7 @@ impl Settings {
     }
 
     fn load() -> Self {
-        let default_lang = if winutil::system_lang_is_simplified_chinese() { Lang::Zh } else { Lang::En };
+        let default_lang = Lang::from_windows_langid(winutil::system_ui_langid()).unwrap_or(Lang::En);
         let mut s = Settings { theme: ThemePreference::System, lang: default_lang };
         let text = Self::path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
         for line in text.lines() {

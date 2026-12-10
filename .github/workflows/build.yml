@@ -18,7 +18,7 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -37,7 +37,7 @@ jobs:
           "$($v.ProductName) $($v.FileVersion)"
           if ($v.ProductName -ne "Disk Space Optimizer") { throw "Version info missing from the exe" }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: disk-space-optimizer
           path: target/release/disk-space-optimizer.exe

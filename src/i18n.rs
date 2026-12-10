@@ -11,16 +11,18 @@ use std::sync::OnceLock;
 pub enum Lang {
     En,
     Zh,
+    Id,
 }
 
 impl Lang {
-    pub const ALL: [Lang; 2] = [Lang::En, Lang::Zh];
+    pub const ALL: [Lang; 3] = [Lang::En, Lang::Zh, Lang::Id];
 
     /// Shown in the language picker, always in the language itself.
     pub fn native_name(self) -> &'static str {
         match self {
             Lang::En => "English",
             Lang::Zh => "简体中文",
+            Lang::Id => "Bahasa Indonesia",
         }
     }
 
@@ -28,11 +30,29 @@ impl Lang {
         match self {
             Lang::En => "en",
             Lang::Zh => "zh-CN",
+            Lang::Id => "id",
         }
     }
 
     pub fn from_code(s: &str) -> Option<Lang> {
         Lang::ALL.into_iter().find(|l| l.code() == s)
+    }
+
+    /// The language matching a Windows UI language id, if we have it.
+    pub fn from_windows_langid(id: u16) -> Option<Lang> {
+        match id {
+            0x0804 | 0x1004 => Some(Lang::Zh), // Simplified Chinese (PRC, Singapore)
+            _ if id & 0x3ff == 0x21 => Some(Lang::Id), // Indonesian
+            _ => None,
+        }
+    }
+
+    fn table(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Lang::En => &[],
+            Lang::Zh => ZH,
+            Lang::Id => crate::i18n_id::ID,
+        }
     }
 }
 
@@ -43,23 +63,20 @@ pub fn set_lang(l: Lang) {
 }
 
 pub fn lang() -> Lang {
-    if LANG.load(Relaxed) == Lang::Zh as u8 {
-        Lang::Zh
-    } else {
-        Lang::En
-    }
+    let v = LANG.load(Relaxed);
+    Lang::ALL.into_iter().find(|l| *l as u8 == v).unwrap_or(Lang::En)
 }
 
-fn zh_map() -> &'static HashMap<&'static str, &'static str> {
-    static M: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
-    M.get_or_init(|| ZH.iter().copied().collect())
+fn map(l: Lang) -> &'static HashMap<&'static str, &'static str> {
+    static M: OnceLock<Vec<HashMap<&'static str, &'static str>>> = OnceLock::new();
+    &M.get_or_init(|| Lang::ALL.iter().map(|l| l.table().iter().copied().collect()).collect())[l as usize]
 }
 
 /// Translate a fixed string.
 pub fn tr(en: &str) -> &str {
     match lang() {
         Lang::En => en,
-        Lang::Zh => zh_map().get(en).copied().unwrap_or(en),
+        l => map(l).get(en).copied().unwrap_or(en),
     }
 }
 
@@ -421,7 +438,7 @@ mod tests {
     /// Every literal passed to tr()/trf()/lbl()/note() in the given source.
     fn literals(src: &str) -> Vec<String> {
         let mut out = Vec::new();
-        for f in ["tr(\"", "trf(\"", "lbl(\"", "note(\""] {
+        for f in ["tr(", "trf(", "lbl(", "note("] {
             let mut from = 0;
             while let Some(pos) = src[from..].find(f) {
                 let at = from + pos;
@@ -430,7 +447,9 @@ mod tests {
                 if prev.is_alphanumeric() || prev == '_' {
                     continue;
                 }
-                let body = &src[from..];
+                // The string may start on the next line: `trf(\n    "..."`.
+                let after = src[from..].trim_start();
+                let Some(body) = after.strip_prefix('"') else { continue };
                 let mut end = 0;
                 let bytes = body.as_bytes();
                 while end < bytes.len() && !(bytes[end] == b'"' && (end == 0 || bytes[end - 1] != b'\\' || (end >= 2 && bytes[end - 2] == b'\\'))) {
@@ -443,24 +462,32 @@ mod tests {
     }
 
     #[test]
-    fn every_ui_string_has_a_chinese_translation() {
-        let map = zh_map();
+    fn every_ui_string_is_translated_in_every_language() {
         let mut keys: Vec<String> = Vec::new();
         for src in [include_str!("main.rs"), include_str!("rules.rs")] {
             keys.extend(literals(src));
         }
         keys.extend(crate::rules::rule_texts().into_iter().map(String::from));
         assert!(keys.len() > 200, "parser found too few strings: {}", keys.len());
-        let missing: Vec<&String> = keys.iter().filter(|k| !k.is_empty() && !map.contains_key(k.as_str())).collect();
-        assert!(missing.is_empty(), "missing Chinese translations:\n{missing:#?}");
+        for l in [Lang::Zh, Lang::Id] {
+            let missing: Vec<&String> = keys.iter().filter(|k| !k.is_empty() && !map(l).contains_key(k.as_str())).collect();
+            assert!(missing.is_empty(), "missing {} translations:\n{missing:#?}", l.native_name());
+            // No stale entries either: every table key is used somewhere.
+            let unused: Vec<&str> = l.table().iter().map(|e| e.0).filter(|k| !keys.iter().any(|x| x == k)).collect();
+            assert!(unused.is_empty(), "unused {} entries:\n{unused:#?}", l.native_name());
+            assert_eq!(map(l).len(), l.table().len(), "duplicate keys in the {} table", l.native_name());
+        }
     }
 
     #[test]
     fn translations_keep_their_placeholders() {
-        for (en, zh) in ZH {
-            for i in 0..6 {
-                let p = format!("{{{i}}}");
-                assert_eq!(en.contains(&p), zh.contains(&p), "placeholder {p} mismatch in {en:?}");
+        for l in [Lang::Zh, Lang::Id] {
+            for (en, t) in l.table() {
+                for i in 0..6 {
+                    let p = format!("{{{i}}}");
+                    assert_eq!(en.contains(&p), t.contains(&p), "{}: placeholder {p} mismatch in {en:?}", l.native_name());
+                }
+                assert_eq!(en.starts_with(' '), t.starts_with(' '), "{}: leading space mismatch in {en:?}", l.native_name());
             }
         }
     }
@@ -472,6 +499,17 @@ mod tests {
         set_lang(Lang::Zh);
         assert_eq!(trf("Freed {0} from {1} folder(s), {2} items deleted.", &[&"1 GB", &3, &7]), "已从 3 个文件夹释放 1 GB，删除了 7 项。");
         assert_eq!(tr("not in table"), "not in table");
+        set_lang(Lang::Id);
+        assert_eq!(trf("Freed {0} from {1} folder(s), {2} items deleted.", &[&"1 GB", &3, &7]), "1 GB dibebaskan dari 3 folder, 7 item dihapus.");
         set_lang(Lang::En);
+    }
+
+    #[test]
+    fn windows_language_picks_the_right_translation() {
+        assert_eq!(Lang::from_windows_langid(0x0804), Some(Lang::Zh));
+        assert_eq!(Lang::from_windows_langid(0x1004), Some(Lang::Zh));
+        assert_eq!(Lang::from_windows_langid(0x0404), None); // Traditional Chinese (Taiwan)
+        assert_eq!(Lang::from_windows_langid(0x0421), Some(Lang::Id));
+        assert_eq!(Lang::from_windows_langid(0x0409), None); // English (US)
     }
 }

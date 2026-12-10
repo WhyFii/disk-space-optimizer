@@ -14,7 +14,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=for-the-badge)](LICENSE)
 [![Build](https://img.shields.io/github/actions/workflow/status/FayFuhrer/disk-space-optimizer/build.yml?branch=main&style=for-the-badge&label=build)](https://github.com/FayFuhrer/disk-space-optimizer/actions/workflows/build.yml)
 
-No install · No account · No ads · No telemetry · One ~5 MB exe · English & 简体中文 · Light & dark mode
+No install · No account · No ads · No telemetry · One ~5 MB exe · English · 简体中文 · Bahasa Indonesia · Light & dark mode
 
 ![Disk Space Optimizer screenshot](docs/screenshot.png)
 
@@ -46,7 +46,7 @@ On the first test machine it found **14 GB of pure junk** and **6.7 GB of unused
 | 🗺️ **See it all at once** | A colour-coded **treemap**: every folder is a block sized by the space it uses, so the space hogs jump out. |
 | 🔍 **Explore everything** | Drill-down folder explorer with size bars, plus a list of every file over 100 MB. |
 | 🪶 **Portable** | One exe. Run it from anywhere, even a USB stick. |
-| 🌏 **Speaks your language** | English and Simplified Chinese (简体中文), picked automatically from Windows. Chinese, Japanese and Korean folder names display correctly. |
+| 🌏 **Speaks your language** | English, Simplified Chinese (简体中文) and Indonesian (Bahasa Indonesia), picked automatically from Windows. Chinese, Japanese and Korean folder names display correctly. |
 | 🌗 **Light or dark** | Follows your Windows theme, or pick Light/Dark yourself. |
 
 ## 🚦 The priority system
@@ -107,12 +107,12 @@ cargo test --release -- --include-ignored --nocapture
 | `src/analysis.rs` | Turns the folder tree into a prioritised to-do list |
 | `src/winutil.rs` | Windows bits: Recycle Bin, uninstall registry, disk info |
 | `src/main.rs` | The UI (egui), including the treemap |
-| `src/i18n.rs` | Translations (English, 简体中文) |
+| `src/i18n.rs` | Translation layer; `src/i18n_id.rs` holds Bahasa Indonesia |
 | `build.rs`, `assets/` | App icon and version info (`assets/make_icon.py` redraws the icon) |
 
 ## 🤝 Contributing
 
-🌐 **Translations welcome!** All UI text lives in [`src/i18n.rs`](src/i18n.rs). Fix a Chinese string or add a new language there, and a test makes sure nothing is left untranslated.
+🌐 **Translations welcome!** All UI text lives in [`src/i18n.rs`](src/i18n.rs) and [`src/i18n_id.rs`](src/i18n_id.rs). Fix a translation or add a new language there, and a test makes sure nothing is left untranslated.
 
 Found a big junk folder the app doesn't recognise? **That's the most useful contribution there is.** Add a one-line rule to [`src/rules.rs`](src/rules.rs):
 
