@@ -2,7 +2,8 @@
 
 # 🧹 Disk Space Optimizer
 
-### Your C: drive is full. Find out why in about 4 seconds.
+### Your C: drive is full. Find out why in about 5 seconds.
+### Free up gigabytes with one click.
 
 **A tiny, fast Windows app that scans your whole drive, finds what's eating your storage,<br>and tells you exactly what's safe to delete. Junk first.**
 
@@ -34,10 +35,11 @@ On the first test machine it found **14 GB of pure junk** and **6.7 GB of unused
 
 | | |
 |---|---|
-| 🚀 **Stupidly fast** | Multi-threaded Rust scanner. A 110 GB drive with 600,000 files took **~4 seconds**. |
+| 🚀 **Stupidly fast** | Multi-threaded Rust scanner. A 100 GB drive with 570,000 files takes **about 5 seconds**. |
 | 🧠 **Knows what's safe** | 100+ built-in rules sort every folder from *"delete now"* to *"never touch"*. |
 | 🎯 **Prioritised, not just sorted** | Instead of a wall of folder sizes, you get a to-do list: the safest, biggest wins at the top. |
-| 🗑️ **One-click cleanup** | Clear caches and temp files straight from the app (to the Recycle Bin by default). |
+| 🗑️ **One-click cleanup** | Every junk folder comes pre-ticked. One button cleans them all (**13.7 GB in one go** on the test PC). |
+| 📏 **Honest sizes** | Windows' WinSxS hard links are counted once, so the Windows folder isn't shown several GB bigger than it is. |
 | 🎮 **Finds forgotten games** | Lists every Steam, Epic, Riot, GOG, Ubisoft, EA and Xbox game separately with its size. |
 | 🧾 **Proper uninstalls** | Programs are removed with their **official uninstaller**, never by deleting folders. |
 | 🔍 **Explore everything** | Drill-down folder explorer with size bars, plus a list of every file over 100 MB. |
@@ -59,12 +61,13 @@ It also spots the sneaky stuff: `hiberfil.sys` (often 6+ GB, with the exact comm
 
 ## 🛡️ Built to be safe
 
-- ♻️ Cleaning goes to the **Recycle Bin** by default. Permanent delete is opt-in.
+- ♻️ Junk is deleted permanently by default (apps rebuild it, and the Recycle Bin wouldn't free any space). Single files go to the **Recycle Bin** unless you choose otherwise.
 - ✅ **Every** destructive action asks for confirmation first.
 - 🔒 System folders and personal files **can't** be bulk-deleted.
 - 🔗 Junctions and symlinks are skipped, so nothing gets counted twice and nothing outside the folder gets deleted.
 - ☁️ OneDrive cloud-only files aren't counted (they don't use disk space).
 - 🚫 Files that are in use are skipped automatically.
+- 🧪 The delete, junction-safety and uninstaller logic is covered by automated tests.
 - 👀 100% local. It never connects to the internet.
 
 ## 📥 Get it

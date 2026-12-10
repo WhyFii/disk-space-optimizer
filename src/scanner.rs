@@ -45,9 +45,27 @@ pub struct Progress {
     pub denied: AtomicU64,
     pub cancel: AtomicBool,
     pub current: Mutex<String>,
+    /// Bytes skipped because they are extra hard links (counted elsewhere).
+    pub shared: AtomicU64,
+    /// Lowercase path of `<root>\Windows\WinSxS`; empty disables hard-link checks.
+    pub winsxs: String,
+}
+
+impl Progress {
+    /// Progress for a full drive scan: enables WinSxS hard-link de-duplication.
+    pub fn for_root(root: &Path) -> Self {
+        Self { winsxs: root.join("Windows").join("WinSxS").display().to_string().to_lowercase(), ..Default::default() }
+    }
 }
 
 pub fn scan(path: &Path, name: String, p: &Progress) -> (DirNode, Vec<BigFile>) {
+    scan_dir(path, name, p, false)
+}
+
+/// `in_winsxs`: inside Windows\WinSxS, where most files are hard links to files
+/// in System32 & co. Counting them again would make Windows look several GB
+/// bigger than it is, so files with more than one link are skipped there.
+fn scan_dir(path: &Path, name: String, p: &Progress, in_winsxs: bool) -> (DirNode, Vec<BigFile>) {
     let mut node = DirNode { name, size: 0, files: 0, denied: false, children: Vec::new() };
     let mut big = Vec::new();
     if p.cancel.load(Relaxed) {
@@ -83,6 +101,10 @@ pub fn scan(path: &Path, name: String, p: &Progress) -> (DirNode, Vec<BigFile>) 
                 continue;
             }
             let len = md.len();
+            if in_winsxs && crate::winutil::link_count(&e.path()).is_some_and(|n| n > 1) {
+                p.shared.fetch_add(len, Relaxed);
+                continue;
+            }
             n_files += 1;
             n_bytes += len;
             if len >= BIG_FILE_MIN {
@@ -94,7 +116,14 @@ pub fn scan(path: &Path, name: String, p: &Progress) -> (DirNode, Vec<BigFile>) 
     p.bytes.fetch_add(n_bytes, Relaxed);
 
     let results: Vec<(DirNode, Vec<BigFile>)> =
-        subdirs.into_par_iter().map(|(sp, sn)| scan(&sp, sn, p)).collect();
+        subdirs
+            .into_par_iter()
+            .map(|(sp, sn)| {
+                let child_in = in_winsxs
+                    || (!p.winsxs.is_empty() && sp.display().to_string().to_lowercase() == p.winsxs);
+                scan_dir(&sp, sn, p, child_in)
+            })
+            .collect();
 
     node.size = n_bytes;
     node.files = n_files;

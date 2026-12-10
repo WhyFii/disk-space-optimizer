@@ -5,13 +5,16 @@ mod rules;
 mod scanner;
 mod winutil;
 
+#[cfg(test)]
+mod tests;
+
 use analysis::{fmt_size, rel_segs, FileRec, Rec};
 use eframe::egui::{self, Align, Align2, Color32, Layout, RichText};
 use egui_extras::{Column, TableBuilder};
 use rules::{Category, Special};
 use scanner::{DirNode, Progress};
 use std::path::Path;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -44,11 +47,14 @@ struct ScanOutput {
     elapsed: Duration,
     cancelled: bool,
     denied: u64,
+    /// WinSxS bytes that are hard links to files counted elsewhere.
+    shared: u64,
 }
 
 enum Msg {
     Scan(Box<ScanOutput>),
-    Cleaned { path: String, report: CleanReport, node: DirNode, permanent: bool, bin: bool },
+    /// One entry per cleaned folder: (path, report, re-scanned folder).
+    Cleaned { results: Vec<(String, CleanReport, DirNode)>, permanent: bool, bin: bool },
     FileDeleted { path: String, size: u64, result: Result<(), String>, permanent: bool },
     Uninstall(Vec<UninstallEntry>),
 }
@@ -62,6 +68,7 @@ enum Tab {
 
 enum Pending {
     Clean(usize),
+    CleanMany(Vec<usize>),
     EmptyBin(usize),
     Uninstall(usize),
     DeleteFile(usize),
@@ -95,7 +102,15 @@ struct App {
     tree_path: Vec<usize>,
     show_cat: [bool; 5],
     search: String,
-    permanent: bool,
+    /// Junk is deleted permanently by default (it's rebuilt anyway, and the
+    /// Recycle Bin wouldn't free any space).
+    junk_permanent: bool,
+    /// Single files go to the Recycle Bin by default.
+    file_permanent: bool,
+    /// Bulk-clean checkboxes, indexed like `data.recs`.
+    checked: Vec<bool>,
+    /// (folders done, total) while a clean is running.
+    clean_progress: Option<(Arc<AtomicUsize>, usize)>,
     pending: Option<Pending>,
     busy: bool,
     status: String,
@@ -134,7 +149,10 @@ impl App {
             tree_path: Vec::new(),
             show_cat: [true; 5],
             search: String::new(),
-            permanent: false,
+            junk_permanent: true,
+            file_permanent: false,
+            checked: Vec::new(),
+            clean_progress: None,
             pending: None,
             busy: false,
             status: String::new(),
@@ -143,7 +161,7 @@ impl App {
     }
 
     fn start_scan(&mut self, ctx: &egui::Context) {
-        self.progress = Arc::new(Progress::default());
+        self.progress = Arc::new(Progress::for_root(Path::new(&self.drive)));
         self.scanning = true;
         self.scan_started = Instant::now();
         self.data = None;
@@ -171,6 +189,7 @@ impl App {
                 elapsed: t.elapsed(),
                 cancelled: p.cancel.load(Relaxed),
                 denied: p.denied.load(Relaxed),
+                shared: p.shared.load(Relaxed),
             };
             let _ = tx.send(Msg::Scan(Box::new(out)));
             ctx.request_repaint();
@@ -204,23 +223,36 @@ impl App {
                         s += &format!(" {} folders couldn't be read", out.denied);
                         s += if self.admin { "." } else { " (restart as administrator to include them)." };
                     }
+                    if out.shared > 0 {
+                        s += &format!(" {} of WinSxS hard links were counted only once.", fmt_size(out.shared));
+                    }
                     self.status = s;
+                    self.checked = out.recs.iter().map(bulk_cleanable).collect();
                     self.data = Some(*out);
                     self.attach_uninstall();
                     self.disk = winutil::disk_space(&self.drive);
                 }
-                Msg::Cleaned { path, report, node, permanent, bin } => {
+                Msg::Cleaned { results, permanent, bin } => {
                     self.busy = false;
-                    let freed = self.replace_node(&path, node);
+                    self.clean_progress = None;
+                    let n = results.len();
+                    let (mut freed, mut removed, mut failed, mut first_error) = (0u64, 0u64, 0u64, None);
+                    for (path, report, node) in results {
+                        freed += self.replace_node(&path, node);
+                        removed += report.removed;
+                        failed += report.failed;
+                        first_error = first_error.or(report.first_error);
+                    }
                     self.status = if bin {
-                        match report.first_error {
+                        match first_error {
                             None => format!("Recycle Bin emptied - freed {}.", fmt_size(freed)),
                             Some(e) => format!("Could not empty the Recycle Bin: {e}"),
                         }
                     } else {
-                        let mut s = format!("Removed {} from {} ({} items", fmt_size(freed), path, report.removed);
-                        if report.failed > 0 {
-                            s += &format!(", {} skipped - in use or need administrator", report.failed);
+                        let what = if n == 1 { "1 folder".to_string() } else { format!("{n} folders") };
+                        let mut s = format!("Freed {} from {what} ({removed} items deleted", fmt_size(freed));
+                        if failed > 0 {
+                            s += &format!(", {failed} skipped because they're in use or need administrator rights");
                         }
                         s += ").";
                         if !permanent && freed > 0 {
@@ -299,26 +331,39 @@ impl App {
     fn execute(&mut self, p: Pending, ctx: &egui::Context) {
         let Some(d) = &self.data else { return };
         match p {
-            Pending::Clean(i) | Pending::EmptyBin(i) => {
+            Pending::Clean(_) | Pending::CleanMany(_) | Pending::EmptyBin(_) => {
                 let bin = matches!(p, Pending::EmptyBin(_));
-                let path = d.recs[i].path.clone();
-                let permanent = self.permanent;
+                let idxs = match p {
+                    Pending::Clean(i) | Pending::EmptyBin(i) => vec![i],
+                    Pending::CleanMany(v) => v,
+                    _ => unreachable!(),
+                };
+                let paths: Vec<String> = idxs.iter().map(|&i| d.recs[i].path.clone()).collect();
+                let permanent = self.junk_permanent;
                 let drive = d.root_path.clone();
                 let tx = self.tx.clone();
                 let ctx = ctx.clone();
+                let done = Arc::new(AtomicUsize::new(0));
+                self.clean_progress = Some((done.clone(), paths.len()));
                 self.busy = true;
-                self.status = if bin { "Emptying Recycle Bin...".into() } else { format!("Cleaning {path}...") };
+                self.status = if bin { "Emptying Recycle Bin...".into() } else { format!("Cleaning {} folder(s)...", paths.len()) };
                 std::thread::spawn(move || {
-                    let report = if bin {
-                        match winutil::empty_recycle_bin(&drive) {
-                            Ok(()) => CleanReport::default(),
-                            Err(e) => CleanReport { first_error: Some(e), ..Default::default() },
-                        }
-                    } else {
-                        winutil::clean_contents(Path::new(&path), permanent)
-                    };
-                    let (node, _) = scanner::scan(Path::new(&path), String::new(), &Progress::default());
-                    let _ = tx.send(Msg::Cleaned { path, report, node, permanent, bin });
+                    let mut results = Vec::with_capacity(paths.len());
+                    for path in paths {
+                        let report = if bin {
+                            match winutil::empty_recycle_bin(&drive) {
+                                Ok(()) => CleanReport::default(),
+                                Err(e) => CleanReport { first_error: Some(e), ..Default::default() },
+                            }
+                        } else {
+                            winutil::clean_contents(Path::new(&path), permanent)
+                        };
+                        let (node, _) = scanner::scan(Path::new(&path), String::new(), &Progress::default());
+                        results.push((path, report, node));
+                        done.fetch_add(1, Relaxed);
+                        ctx.request_repaint();
+                    }
+                    let _ = tx.send(Msg::Cleaned { results, permanent, bin });
                     ctx.request_repaint();
                 });
             }
@@ -332,7 +377,7 @@ impl App {
             }
             Pending::DeleteFile(i) => {
                 let f = &d.files[i];
-                let (path, size, permanent) = (f.path.clone(), f.size, self.permanent);
+                let (path, size, permanent) = (f.path.clone(), f.size, self.file_permanent);
                 let tx = self.tx.clone();
                 let ctx = ctx.clone();
                 self.busy = true;
@@ -440,6 +485,10 @@ impl App {
                 ui.label(RichText::new(cur).small().weak());
             }
 
+            if let Some((done, total)) = &self.clean_progress {
+                let done = done.load(Relaxed);
+                ui.add(egui::ProgressBar::new(done as f32 / (*total).max(1) as f32).animate(true).text(format!("Cleaning... {done} of {total} folders")));
+            }
             if !self.status.is_empty() {
                 ui.label(RichText::new(&self.status).italics());
             }
@@ -495,8 +544,40 @@ impl App {
             ui.add(egui::TextEdit::singleline(&mut self.search).desired_width(220.0));
             ui.label(RichText::new("Sorted by priority (P1 = delete first), then size. Click a row for details and actions.").weak());
         });
-        ui.add_space(4.0);
         let d = self.data.as_ref()?;
+        let mut action = None;
+        // Bulk clean bar
+        let (n_sel, sel_size) = d
+            .recs
+            .iter()
+            .zip(&self.checked)
+            .filter(|(_, &c)| c)
+            .fold((0usize, 0u64), |(n, s), (r, _)| (n + 1, s + r.size));
+        let n_cleanable = d.recs.iter().filter(|r| bulk_cleanable(r)).count();
+        if n_cleanable > 0 {
+            egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let label = RichText::new(format!("Clean {} selected junk folders ({})", n_sel, fmt_size(sel_size)))
+                        .strong()
+                        .color(Color32::BLACK);
+                    let btn = egui::Button::new(label).fill(Category::Junk.color());
+                    if ui.add_enabled(!self.busy && n_sel > 0, btn).clicked() {
+                        let idxs = self.checked.iter().enumerate().filter(|(_, &c)| c).map(|(i, _)| i).collect();
+                        action = Some(Action::Ask(Pending::CleanMany(idxs)));
+                    }
+                    if ui.link("Select all junk").clicked() {
+                        self.checked = d.recs.iter().map(bulk_cleanable).collect();
+                    }
+                    if ui.link("Select none").clicked() {
+                        self.checked.iter_mut().for_each(|c| *c = false);
+                    }
+                    ui.separator();
+                    ui.checkbox(&mut self.junk_permanent, "Delete permanently")
+                        .on_hover_text("Junk is rebuilt automatically, so it is deleted for good by default. Untick to send it to the Recycle Bin instead (frees no space until you empty it).");
+                });
+            });
+        }
+        ui.add_space(4.0);
         let q = self.search.to_lowercase();
         let rows: Vec<usize> = d
             .recs
@@ -512,13 +593,14 @@ impl App {
             .striped(true)
             .resizable(true)
             .cell_layout(Layout::left_to_right(Align::Center))
+            .column(Column::exact(24.0))
             .column(Column::exact(100.0))
             .column(Column::exact(80.0))
             .column(Column::exact(110.0))
             .column(Column::initial(250.0).at_least(120.0).clip(true))
             .column(Column::remainder().at_least(150.0).clip(true))
             .header(22.0, |mut h| {
-                for t in ["Priority", "Size", "", "What it is", "Location"] {
+                for t in ["", "Priority", "Size", "", "What it is", "Location"] {
                     h.col(|ui| {
                         ui.strong(t);
                     });
@@ -529,6 +611,13 @@ impl App {
                     let i = rows[row.index()];
                     let r = &d.recs[i];
                     let sel = self.sel_rec == Some(i);
+                    row.col(|ui| {
+                        if bulk_cleanable(r) {
+                            if let Some(c) = self.checked.get_mut(i) {
+                                ui.checkbox(c, "").on_hover_text("Include in bulk clean");
+                            }
+                        }
+                    });
                     row.col(|ui| badge(ui, r.cat));
                     row.col(|ui| {
                         ui.label(RichText::new(fmt_size(r.size)).monospace());
@@ -551,7 +640,7 @@ impl App {
         if clicked.is_some() {
             self.sel_rec = clicked;
         }
-        None
+        action
     }
 
     fn tree_view(&mut self, ui: &mut egui::Ui) -> Option<Action> {
@@ -764,8 +853,8 @@ impl App {
         }
         match (r.cat, r.special) {
             (Category::Junk, Special::None) => {
-                ui.checkbox(&mut self.permanent, "Delete permanently (frees space right away)");
-                if !self.permanent {
+                ui.checkbox(&mut self.junk_permanent, "Delete permanently (frees space right away)");
+                if !self.junk_permanent {
                     ui.label(RichText::new("Items go to the Recycle Bin; the space is freed when you empty it.").small().weak());
                 }
                 if ui.add_enabled(!self.busy, egui::Button::new(RichText::new("Clean contents...").color(r.cat.color()))).clicked() {
@@ -873,7 +962,10 @@ impl App {
             act = Some(Action::Explorer(f.path.clone(), true));
         }
         if f.cat != Category::System {
-            ui.checkbox(&mut self.permanent, "Delete permanently (frees space right away)");
+            ui.checkbox(&mut self.file_permanent, "Delete permanently (frees space right away)");
+            if !self.file_permanent {
+                ui.label(RichText::new("The file goes to the Recycle Bin; the space is freed when you empty it.").small().weak());
+            }
             if ui.add_enabled(!self.busy, egui::Button::new("Delete file...")).clicked() {
                 act = Some(Action::Ask(Pending::DeleteFile(i)));
             }
@@ -883,7 +975,10 @@ impl App {
 
     fn confirm_window(&mut self, ctx: &egui::Context) {
         let (Some(p), Some(d)) = (&self.pending, &self.data) else { return };
-        let how = if self.permanent { "PERMANENTLY deleted. This cannot be undone." } else { "moved to the Recycle Bin." };
+        let how_of = |permanent: bool| {
+            if permanent { "PERMANENTLY deleted. This cannot be undone." } else { "moved to the Recycle Bin." }
+        };
+        let how = how_of(self.junk_permanent);
         let (title, text, ok) = match p {
             Pending::Clean(i) => {
                 let r = &d.recs[*i];
@@ -891,6 +986,18 @@ impl App {
                     "Clean folder contents?",
                     format!("Everything inside\n{}\n({}) will be {}\nThe folder itself is kept. Files in use are skipped.", r.path, fmt_size(r.size), how),
                     "Clean",
+                )
+            }
+            Pending::CleanMany(v) => {
+                let total: u64 = v.iter().map(|&i| d.recs[i].size).sum();
+                let mut list: String = v.iter().take(8).map(|&i| format!("  - {} ({})\n", d.recs[i].label, fmt_size(d.recs[i].size))).collect();
+                if v.len() > 8 {
+                    list += &format!("  ... and {} more\n", v.len() - 8);
+                }
+                (
+                    "Clean selected junk?",
+                    format!("The contents of {} junk folders ({}) will be {}\n\n{}\nThe folders themselves are kept. Files in use are skipped.", v.len(), fmt_size(total), how, list),
+                    "Clean all",
                 )
             }
             Pending::EmptyBin(i) => (
@@ -904,7 +1011,7 @@ impl App {
             }
             Pending::DeleteFile(i) => {
                 let f = &d.files[*i];
-                ("Delete file?", format!("{}\n({}) will be {}", f.path, fmt_size(f.size), how), "Delete")
+                ("Delete file?", format!("{}\n({}) will be {}", f.path, fmt_size(f.size), how_of(self.file_permanent)), "Delete")
             }
         };
         let mut decision = None;
@@ -957,6 +1064,11 @@ impl eframe::App for App {
 }
 
 // ---------------------------------------------------------------------------
+
+/// Junk folders that can be emptied in one go (not the Recycle Bin or Disk Cleanup items).
+fn bulk_cleanable(r: &Rec) -> bool {
+    r.cat == Category::Junk && r.special == Special::None && r.size > 0
+}
 
 fn truncate(ui: &mut egui::Ui) {
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);

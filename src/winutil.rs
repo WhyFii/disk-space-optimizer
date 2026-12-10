@@ -16,6 +16,49 @@ extern "system" {
     fn GetDriveTypeW(root: *const u16) -> u32;
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateFileW(name: *const u16, access: u32, share: u32, sec: *const u8, disp: u32, flags: u32, template: isize) -> isize;
+    fn GetFileInformationByHandle(h: isize, info: *mut FileInfo) -> i32;
+    fn CloseHandle(h: isize) -> i32;
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct FileInfo {
+    attributes: u32,
+    times: [u32; 6],
+    volume_serial: u32,
+    size_high: u32,
+    size_low: u32,
+    links: u32,
+    index_high: u32,
+    index_low: u32,
+}
+
+/// Number of hard links to a file, or None if it can't be opened.
+pub fn link_count(path: &Path) -> Option<u32> {
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const SHARE_ALL: u32 = 0x7;
+    const OPEN_EXISTING: u32 = 3;
+    const BACKUP_SEMANTICS_AND_OPEN_REPARSE: u32 = 0x0200_0000 | 0x0020_0000;
+    let mut s = path.display().to_string();
+    if s.len() > 240 && !s.starts_with(r"\\") {
+        s = format!(r"\\?\{s}");
+    }
+    let w = wide(&s);
+    unsafe {
+        let h = CreateFileW(w.as_ptr(), FILE_READ_ATTRIBUTES, SHARE_ALL, std::ptr::null(), OPEN_EXISTING, BACKUP_SEMANTICS_AND_OPEN_REPARSE, 0);
+        if h == -1 {
+            return None;
+        }
+        let mut info = FileInfo::default();
+        let ok = GetFileInformationByHandle(h, &mut info);
+        CloseHandle(h);
+        (ok != 0).then_some(info.links)
+    }
+}
+
 #[link(name = "shell32")]
 extern "system" {
     fn IsUserAnAdmin() -> i32;

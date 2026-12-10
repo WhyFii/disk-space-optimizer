@@ -165,8 +165,9 @@ mod tests {
     #[ignore]
     fn scan_c_drive() {
         let t = std::time::Instant::now();
-        let p = Progress::default();
+        let p = Progress::for_root(std::path::Path::new("C:\\"));
         let (root, big) = scan(std::path::Path::new("C:\\"), "C:\\".into(), &p);
+        println!("WinSxS hard links counted once: {}", fmt_size(p.shared.load(std::sync::atomic::Ordering::Relaxed)));
         let recs = build_recs(&root, "C:\\");
         let files = build_files(big, "C:\\");
         println!("scanned {} in {:?}, {} files, {} denied dirs", fmt_size(root.size), t.elapsed(),
