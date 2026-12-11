@@ -3,7 +3,6 @@
 
 use rayon::prelude::*;
 use std::fs;
-use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
@@ -13,6 +12,7 @@ pub const BIG_FILE_MIN: u64 = 100 * 1024 * 1024;
 
 /// FILE_ATTRIBUTE_OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS:
 /// cloud-only placeholders (OneDrive etc.) that take no real disk space.
+#[cfg(windows)]
 const CLOUD_ONLY: u32 = 0x0000_1000 | 0x0004_0000 | 0x0040_0000;
 
 pub struct DirNode {
@@ -48,14 +48,81 @@ pub struct Progress {
     /// Bytes skipped because they are extra hard links (counted elsewhere).
     pub shared: AtomicU64,
     /// Lowercase path of `<root>\Windows\WinSxS`; empty disables hard-link checks.
+    #[cfg(windows)]
     pub winsxs: String,
+    /// Device id of the scanned file system; other mounts below it (/proc,
+    /// /sys, a separate /home...) are skipped like `du -x`. 0 = don't check.
+    #[cfg(unix)]
+    pub root_dev: u64,
+    /// (device, inode) of files with several hard links already counted.
+    #[cfg(unix)]
+    seen: Mutex<std::collections::HashSet<(u64, u64)>>,
 }
 
 impl Progress {
     /// Progress for a full drive scan: enables WinSxS hard-link de-duplication.
+    #[cfg(windows)]
     pub fn for_root(root: &Path) -> Self {
         Self { winsxs: root.join("Windows").join("WinSxS").display().to_string().to_lowercase(), ..Default::default() }
     }
+
+    /// Progress for a full scan of a mount point: stays on its file system.
+    #[cfg(unix)]
+    pub fn for_root(root: &Path) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self { root_dev: fs::metadata(root).map_or(0, |m| m.dev()), ..Default::default() }
+    }
+}
+
+/// Bytes a file takes on disk, or None if it must not be counted.
+#[cfg(windows)]
+fn counted_size(e: &fs::DirEntry, md: &fs::Metadata, p: &Progress, in_winsxs: bool) -> Option<u64> {
+    use std::os::windows::fs::MetadataExt;
+    if md.file_attributes() & CLOUD_ONLY != 0 {
+        return None;
+    }
+    let len = md.len();
+    if in_winsxs && crate::platform::link_count(&e.path()).is_some_and(|n| n > 1) {
+        p.shared.fetch_add(len, Relaxed);
+        return None;
+    }
+    Some(len)
+}
+
+/// Bytes a file takes on disk (allocated blocks, so sparse VM and container
+/// images aren't overstated). A file with several hard links counts once.
+#[cfg(unix)]
+fn counted_size(_e: &fs::DirEntry, md: &fs::Metadata, p: &Progress, _in_winsxs: bool) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let size = md.blocks() * 512;
+    if md.nlink() > 1 && !p.seen.lock().map_or(true, |mut s| s.insert((md.dev(), md.ino()))) {
+        p.shared.fetch_add(size, Relaxed);
+        return None;
+    }
+    Some(size)
+}
+
+/// Whether a sub-folder is on another file system than the scan root.
+#[cfg(unix)]
+fn other_fs(e: &fs::DirEntry, p: &Progress) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    p.root_dev != 0 && e.metadata().is_ok_and(|m| m.dev() != p.root_dev)
+}
+
+#[cfg(windows)]
+fn other_fs(_e: &fs::DirEntry, _p: &Progress) -> bool {
+    false
+}
+
+/// Whether `sp` is the WinSxS folder (Windows only).
+#[cfg(windows)]
+fn is_winsxs(sp: &Path, p: &Progress) -> bool {
+    !p.winsxs.is_empty() && sp.display().to_string().to_lowercase() == p.winsxs
+}
+
+#[cfg(unix)]
+fn is_winsxs(_sp: &Path, _p: &Progress) -> bool {
+    false
 }
 
 pub fn scan(path: &Path, name: String, p: &Progress) -> (DirNode, Vec<BigFile>) {
@@ -95,16 +162,11 @@ fn scan_dir(path: &Path, name: String, p: &Progress, in_winsxs: bool) -> (DirNod
             continue;
         }
         if ft.is_dir() {
-            subdirs.push((e.path(), e.file_name().to_string_lossy().into_owned()));
+            if !other_fs(&e, p) {
+                subdirs.push((e.path(), e.file_name().to_string_lossy().into_owned()));
+            }
         } else if let Ok(md) = e.metadata() {
-            if md.file_attributes() & CLOUD_ONLY != 0 {
-                continue;
-            }
-            let len = md.len();
-            if in_winsxs && crate::winutil::link_count(&e.path()).is_some_and(|n| n > 1) {
-                p.shared.fetch_add(len, Relaxed);
-                continue;
-            }
+            let Some(len) = counted_size(&e, &md, p, in_winsxs) else { continue };
             n_files += 1;
             n_bytes += len;
             if len >= BIG_FILE_MIN {
@@ -119,8 +181,7 @@ fn scan_dir(path: &Path, name: String, p: &Progress, in_winsxs: bool) -> (DirNod
         subdirs
             .into_par_iter()
             .map(|(sp, sn)| {
-                let child_in = in_winsxs
-                    || (!p.winsxs.is_empty() && sp.display().to_string().to_lowercase() == p.winsxs);
+                let child_in = in_winsxs || is_winsxs(&sp, p);
                 scan_dir(&sp, sn, p, child_in)
             })
             .collect();

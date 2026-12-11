@@ -39,11 +39,35 @@ impl Lang {
     }
 
     /// The language matching a Windows UI language id, if we have it.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn from_windows_langid(id: u16) -> Option<Lang> {
         match id {
             0x0804 | 0x1004 => Some(Lang::Zh), // Simplified Chinese (PRC, Singapore)
             _ if id & 0x3ff == 0x21 => Some(Lang::Id), // Indonesian
             _ => None,
+        }
+    }
+
+    /// The language matching a POSIX locale such as `zh_CN.UTF-8`, `id_ID`
+    /// or `en_US`, if we have it (Traditional Chinese locales are not matched).
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn from_locale(locale: &str) -> Option<Lang> {
+        let base = locale.split(['.', '@']).next().unwrap_or("").replace('-', "_").to_ascii_lowercase();
+        let (lang, region) = base.split_once('_').unwrap_or((base.as_str(), ""));
+        match (lang, region) {
+            ("zh", "" | "cn" | "sg" | "hans") => Some(Lang::Zh),
+            ("id" | "in", _) => Some(Lang::Id),
+            ("en", _) => Some(Lang::En),
+            _ => None,
+        }
+    }
+
+    /// Linux wording that replaces the Windows wording of some messages.
+    fn linux_table(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Lang::En => crate::i18n_linux::EN,
+            Lang::Zh => crate::i18n_linux::ZH,
+            Lang::Id => crate::i18n_linux::ID,
         }
     }
 
@@ -72,9 +96,20 @@ fn map(l: Lang) -> &'static HashMap<&'static str, &'static str> {
     &M.get_or_init(|| Lang::ALL.iter().map(|l| l.table().iter().copied().collect()).collect())[l as usize]
 }
 
+fn linux_map(l: Lang) -> &'static HashMap<&'static str, &'static str> {
+    static M: OnceLock<Vec<HashMap<&'static str, &'static str>>> = OnceLock::new();
+    &M.get_or_init(|| Lang::ALL.iter().map(|l| l.linux_table().iter().copied().collect()).collect())[l as usize]
+}
+
 /// Translate a fixed string.
 pub fn tr(en: &str) -> &str {
-    match lang() {
+    let l = lang();
+    if cfg!(not(windows)) {
+        if let Some(t) = linux_map(l).get(en) {
+            return t;
+        }
+    }
+    match l {
         Lang::En => en,
         l => map(l).get(en).copied().unwrap_or(en),
     }
@@ -435,7 +470,7 @@ static ZH: &[(&str, &str)] = &[
     ("Version {0}", "版本 {0}"),
     ("A tiny, fast Windows app that scans your drive, finds what is eating your storage and tells you what is safe to delete. Junk first.", "一个小巧快速的 Windows 应用：扫描你的磁盘，找出占用空间的内容，并告诉你哪些可以安全删除。垃圾优先。"),
     ("Free and open source (MIT license). No install, no account, no ads, no telemetry.", "免费开源（MIT 许可证）。无需安装，无需账号，无广告，无遥测。"),
-    ("Made by FayFuhrer with Rust and egui.", "由 FayFuhrer 使用 Rust 和 egui 制作。"),
+    ("Made by WhyFii with Rust and egui.", "由 WhyFii 使用 Rust 和 egui 制作。"),
     ("GitHub repository", "GitHub 仓库"),
     ("All releases", "所有版本"),
     ("Report a problem or suggest a rule", "报告问题或建议规则"),
@@ -444,6 +479,67 @@ static ZH: &[(&str, &str)] = &[
     ("{0} min ago", "{0} 分钟前"),
     ("{0} h ago", "{0} 小时前"),
     ("Last checked: {0}", "上次检查：{0}"),
+    // ---- Linux
+    ("{0}\n({1}) will be cleaned with this command, run as administrator:\n{2}\nYour system asks for your password first.", "{0}\n（{1}）将以管理员身份运行以下命令进行清理：\n{2}\n系统会先要求你输入密码。"),
+    ("AI model cache", "AI 模型缓存"),
+    ("AI models downloaded with Ollama. Remove the ones you don't use with 'ollama rm <model>'.", "用 Ollama 下载的 AI 模型。用 'ollama rm <模型>' 删除不用的模型。"),
+    ("APT package cache", "APT 软件包缓存"),
+    ("Boot files and kernels", "启动文件和内核"),
+    ("Bottles (Windows apps)", "Bottles（Windows 应用）"),
+    ("Cache folder of an app (~/.cache). Safe to delete; the app rebuilds it. Close the app first.", "应用的缓存文件夹（~/.cache）。可以安全删除，应用会重新生成。请先关闭该应用。"),
+    ("Cache: {0}", "缓存：{0}"),
+    ("Chromium cache", "Chromium 缓存"),
+    ("Clean with system tool...", "用系统工具清理..."),
+    ("Cleared automatically when the computer restarts. Don't delete files here by hand while apps are running.", "电脑重启时会自动清空。应用运行时请勿手动删除这里的文件。"),
+    ("Configuration of the system and its services. Keep.", "系统及其服务的配置。请保留。"),
+    ("Copies of downloaded snap packages. Safe to delete; your system asks for your password.", "已下载的 snap 软件包副本。可以安全删除；系统会要求你输入密码。"),
+    ("Crash reports from the system's error reporter. Safe to delete; your system asks for your password.", "系统错误报告程序生成的崩溃报告。可以安全删除；系统会要求你输入密码。"),
+    ("Crash reports", "崩溃报告"),
+    ("Created by the file system check. Usually empty; keep it.", "由文件系统检查创建，通常为空。请保留。"),
+    ("Docker data", "Docker 数据"),
+    ("Downloaded .deb packages that are already installed. Cleaned with 'apt-get clean'; your system asks for your password.", "已安装过的 .deb 安装包。用 'apt-get clean' 清理；系统会要求你输入密码。"),
+    ("Downloaded AI models. Safe to delete, but programs download them again (often several GB) when they need them.", "已下载的 AI 模型。可以安全删除，但程序需要时会重新下载（通常有好几 GB）。"),
+    ("Files you already deleted. Emptying the Trash frees this space for good.", "你已经删除的文件。清空回收站后才会真正释放这些空间。"),
+    ("Flatpak repository", "Flatpak 仓库"),
+    ("Flatpak runtimes", "Flatpak 运行时"),
+    ("Home folder of the administrator account. Only readable as root.", "管理员账户的主文件夹。只有 root 才能读取。"),
+    ("Images, containers and volumes. Free space with 'docker system prune' instead of deleting files.", "镜像、容器和卷。请用 'docker system prune' 释放空间，不要直接删除文件。"),
+    ("Installed snaps and their older revisions. Remove snaps you don't use with 'snap remove'; snap keeps up to 2 old revisions of each.", "已安装的 snap 及其旧版本。用 'snap remove' 删除不用的 snap；每个 snap 最多保留 2 个旧版本。"),
+    ("Kernels and the boot loader. Old kernels are removed with 'sudo apt autoremove'.", "内核和启动引导程序。旧内核可用 'sudo apt autoremove' 删除。"),
+    ("Libraries that Flatpak apps run on. Run 'flatpak uninstall --unused' to remove runtimes no app needs anymore.", "Flatpak 应用运行所需的库。运行 'flatpak uninstall --unused' 可删除不再被任何应用使用的运行时。"),
+    ("Log files of the system and its services. Old logs are rotated and removed automatically.", "系统及其服务的日志文件。旧日志会自动轮换和删除。"),
+    ("Memory dumps from crashed programs; only useful for debugging. Your system asks for your password to delete them.", "程序崩溃时生成的内存转储，仅用于调试。删除时系统会要求你输入密码。"),
+    ("Mesa shader cache", "Mesa 着色器缓存"),
+    ("Not required by the system. If you don't use it, uninstall it (button below or the software store) instead of deleting the folder.", "系统运行不需要它。如果不用，请卸载（下方按钮或软件商店），不要直接删除文件夹。"),
+    ("Old system logs. Shrunk to 100 MB with 'journalctl --vacuum-size=100M'; your system asks for your password.", "旧的系统日志。用 'journalctl --vacuum-size=100M' 缩减到 100 MB；系统会要求你输入密码。"),
+    ("Ollama models", "Ollama 模型"),
+    ("Part of the desktop or the system. Keep it.", "桌面环境或系统的一部分。请保留。"),
+    ("Programs and libraries installed by the package manager. Remove programs with the software store or 'sudo apt remove', never by deleting files.", "由软件包管理器安装的程序和库。请用软件商店或 'sudo apt remove' 删除程序，切勿直接删除文件。"),
+    ("Proton game data", "Proton 游戏数据"),
+    ("Recovered file fragments", "恢复的文件碎片"),
+    ("Root user's home", "root 用户主文件夹"),
+    ("Run system cleanup?", "运行系统清理？"),
+    ("Run", "运行"),
+    ("Running {0}... (your system asks for your password)", "正在运行 {0}...（系统会要求你输入密码）"),
+    ("Runs '{0}' as administrator; your system asks for your password.", "以管理员身份运行 '{0}'；系统会要求你输入密码。"),
+    ("Shared storage of all Flatpak apps and runtimes. Files are hard-linked into the apps and counted only once, so their size may show up here or under the apps.", "所有 Flatpak 应用和运行时共用的存储。文件以硬链接方式放入各应用，只计算一次，所以它们的大小可能显示在这里，也可能显示在应用下。"),
+    ("Small previews of your pictures and videos. Safe to delete; they are recreated when you open the folders again.", "图片和视频的小预览图。可以安全删除；再次打开文件夹时会重新生成。"),
+    ("Snap download cache", "Snap 下载缓存"),
+    ("Snap packages", "Snap 软件包"),
+    ("Swap file (virtual memory) used by Linux. Keep it; resize it only if you know how.", "Linux 使用的交换文件（虚拟内存）。请保留；只有在你清楚如何操作时才调整大小。"),
+    ("System cleanup didn't run: {0}", "系统清理未运行：{0}"),
+    ("System cleanup finished - freed {0}.", "系统清理完成，释放了 {0}。"),
+    ("System logs (journal)", "系统日志（journal）"),
+    ("System logs", "系统日志"),
+    ("System programs", "系统程序"),
+    ("System settings", "系统设置"),
+    ("Temporary files", "临时文件"),
+    ("Thumbnail cache", "缩略图缓存"),
+    ("Trash", "回收站"),
+    ("Windows compatibility folders of Proton games, often with save games inside. Steam removes a game's folder when you uninstall the game.", "Proton 游戏的 Windows 兼容文件夹，里面常有游戏存档。卸载游戏时 Steam 会删除对应的文件夹。"),
+    ("Windows programs installed with Wine. Uninstall them with 'wine uninstaller', or delete the whole folder if you no longer need any of them.", "用 Wine 安装的 Windows 程序。用 'wine uninstaller' 卸载；如果都不再需要，可以删除整个文件夹。"),
+    ("Windows programs run with Bottles. Remove the bottles you don't need in the Bottles app.", "用 Bottles 运行的 Windows 程序。在 Bottles 应用中删除不需要的 bottle。"),
+    ("Wine prefix", "Wine 前缀"),
 ];
 
 #[cfg(test)]
@@ -484,7 +580,7 @@ mod tests {
     #[test]
     fn every_ui_string_is_translated_in_every_language() {
         let mut keys: Vec<String> = Vec::new();
-        for src in [include_str!("main.rs"), include_str!("rules.rs")] {
+        for src in [include_str!("main.rs"), include_str!("rules.rs"), include_str!("rules_linux.rs")] {
             keys.extend(literals(src));
         }
         keys.extend(crate::rules::rule_texts().into_iter().map(String::from));
@@ -522,6 +618,43 @@ mod tests {
         set_lang(Lang::Id);
         assert_eq!(trf("Freed {0} from {1} folder(s), {2} items deleted.", &[&"1 GB", &3, &7]), "1 GB dibebaskan dari 3 folder, 7 item dihapus.");
         set_lang(Lang::En);
+    }
+
+    fn placeholders(s: &str) -> Vec<usize> {
+        (0..6).filter(|i| s.contains(&format!("{{{i}}}"))).collect()
+    }
+
+    #[test]
+    fn linux_wording_covers_the_same_messages_in_every_language() {
+        let ui: Vec<String> = [include_str!("main.rs"), include_str!("rules.rs")].iter().flat_map(|s| literals(s)).collect();
+        let keys = |t: &'static [(&'static str, &'static str)]| t.iter().map(|e| e.0).collect::<Vec<_>>();
+        let en = Lang::En.linux_table();
+        for l in [Lang::Zh, Lang::Id] {
+            assert_eq!(keys(en), keys(l.linux_table()), "{}: Linux table must list the same keys as English", l.native_name());
+        }
+        for l in Lang::ALL {
+            for (key, t) in l.linux_table() {
+                assert!(ui.iter().any(|k| k == key), "Linux wording for a message the UI doesn't use: {key:?}");
+                let (pk, pt) = (placeholders(key), placeholders(t));
+                assert!(pt.iter().all(|p| pk.contains(p)), "{}: Linux text adds a placeholder in {key:?}", l.native_name());
+                assert_eq!(key.starts_with(' '), t.starts_with(' '), "{}: leading space mismatch in {key:?}", l.native_name());
+            }
+            for ((_, e), (_, t)) in en.iter().zip(l.linux_table()) {
+                assert_eq!(placeholders(e), placeholders(t), "{}: placeholders differ from English in {t:?}", l.native_name());
+            }
+            assert_eq!(linux_map(l).len(), en.len(), "duplicate keys in the {} Linux table", l.native_name());
+        }
+    }
+
+    #[test]
+    fn linux_locale_picks_the_right_translation() {
+        assert_eq!(Lang::from_locale("zh_CN.UTF-8"), Some(Lang::Zh));
+        assert_eq!(Lang::from_locale("zh_SG"), Some(Lang::Zh));
+        assert_eq!(Lang::from_locale("zh_TW.UTF-8"), None);
+        assert_eq!(Lang::from_locale("id_ID.UTF-8"), Some(Lang::Id));
+        assert_eq!(Lang::from_locale("id"), Some(Lang::Id));
+        assert_eq!(Lang::from_locale("en_US.UTF-8@euro"), Some(Lang::En));
+        assert_eq!(Lang::from_locale("de_DE.UTF-8"), None);
     }
 
     #[test]

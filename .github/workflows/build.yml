@@ -1,8 +1,7 @@
 name: Build
 
-# Every push and pull request: run the tests and build the exe with the
-# standard MSVC Rust toolchain. Every published release: build the exe and
-# attach it to that release.
+# Every push and pull request: run the tests and build the app for Windows
+# (MSVC) and Linux. Every published release: attach both builds to it.
 on:
   push:
     branches: [main]
@@ -12,10 +11,10 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write # needed to attach the exe to a release
+  contents: write # needed to attach the builds to a release
 
 jobs:
-  build:
+  windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
@@ -48,3 +47,39 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "${{ github.event.release.tag_name }}" target/release/disk-space-optimizer.exe --clobber
+
+  linux:
+    # 22.04 keeps the binary compatible with older glibc (Pop!_OS / Ubuntu 22.04 and newer).
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libgl1-mesa-dev
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Build and package
+        run: |
+          cargo build --release
+          dir=disk-space-optimizer-linux-x86_64
+          mkdir -p "$dir"
+          cp target/release/disk-space-optimizer assets/icon.png assets/linux/disk-space-optimizer.desktop assets/linux/install.sh "$dir/"
+          chmod +x "$dir/disk-space-optimizer" "$dir/install.sh"
+          tar -czf "$dir.tar.gz" "$dir"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: disk-space-optimizer-linux-x86_64
+          path: disk-space-optimizer-linux-x86_64.tar.gz
+
+      - name: Attach the Linux build to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" disk-space-optimizer-linux-x86_64.tar.gz --clobber

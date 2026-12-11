@@ -1,11 +1,14 @@
 //! Tests for the parts that delete things or run programs. Everything happens
-//! in throwaway folders under %TEMP%.
+//! in throwaway folders under %TEMP% (Windows) or /tmp (Linux). Tests that
+//! rely on one system's features are marked `#[cfg(windows)]` / `#[cfg(unix)]`.
 
 use crate::scanner::{self, Progress};
-use crate::winutil::*;
+use crate::platform::*;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::Command;
+#[cfg(windows)]
 use std::time::Duration;
 
 fn sandbox(name: &str) -> PathBuf {
@@ -18,6 +21,20 @@ fn sandbox(name: &str) -> PathBuf {
 fn write(p: &Path, bytes: usize) {
     fs::create_dir_all(p.parent().unwrap()).unwrap();
     fs::write(p, vec![7u8; bytes]).unwrap();
+}
+
+/// Bytes the scanner counts for a file: its length on Windows, its allocated
+/// blocks on Linux.
+fn counted(p: &Path) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(p).unwrap().blocks() * 512
+    }
+    #[cfg(windows)]
+    {
+        fs::metadata(p).unwrap().len()
+    }
 }
 
 #[test]
@@ -39,6 +56,7 @@ fn permanent_clean_empties_folder_but_keeps_it() {
     fs::remove_dir_all(&d).ok();
 }
 
+#[cfg(windows)]
 #[test]
 fn locked_files_are_skipped_and_the_rest_still_deleted() {
     use std::os::windows::fs::OpenOptionsExt;
@@ -57,6 +75,7 @@ fn locked_files_are_skipped_and_the_rest_still_deleted() {
     fs::remove_dir_all(&d).ok();
 }
 
+#[cfg(windows)]
 #[test]
 fn cleaning_never_follows_a_junction() {
     let d = sandbox("junction");
@@ -115,8 +134,10 @@ fn rescan_after_clean_gives_exact_freed_bytes() {
     write(&d.join("cache").join("a"), 4096);
     write(&d.join("cache").join("b").join("c"), 1024);
     write(&d.join("keep").join("x"), 100);
+    let junk = counted(&d.join("cache").join("a")) + counted(&d.join("cache").join("b").join("c"));
+    let kept = counted(&d.join("keep").join("x"));
     let (mut root, _) = scanner::scan(&d, "root".into(), &Progress::default());
-    assert_eq!(root.size, 5220);
+    assert_eq!(root.size, junk + kept);
 
     let idx = scanner::find_path(&root, &["cache".to_string()]).unwrap();
     clean_contents(&d.join("cache"), true);
@@ -125,11 +146,12 @@ fn rescan_after_clean_gives_exact_freed_bytes() {
     scanner::shrink_along(&mut root, &idx[..idx.len() - 1], freed);
     *scanner::node_at_mut(&mut root, &idx) = new;
 
-    assert_eq!(freed, 5120);
-    assert_eq!(root.size, 100);
+    assert_eq!(freed, junk);
+    assert_eq!(root.size, kept);
     fs::remove_dir_all(&d).ok();
 }
 
+#[cfg(windows)]
 #[test]
 fn winsxs_hard_links_are_counted_once() {
     let d = sandbox("winsxs");
@@ -149,6 +171,7 @@ fn winsxs_hard_links_are_counted_once() {
     fs::remove_dir_all(&d).ok();
 }
 
+#[cfg(windows)]
 #[test]
 fn uninstaller_command_keeps_quoted_paths_with_spaces() {
     let d = sandbox("uninst");
@@ -170,6 +193,7 @@ fn uninstaller_command_keeps_quoted_paths_with_spaces() {
     fs::remove_dir_all(&d).ok();
 }
 
+#[cfg(windows)]
 #[test]
 fn uninstall_matching_picks_the_right_program() {
     let entry = |name: &str, loc: &str| UninstallEntry { name: name.into(), location: loc.to_lowercase(), command: "x".into() };
@@ -187,6 +211,99 @@ fn uninstall_matching_picks_the_right_program() {
     assert_eq!(match_uninstall(&e, r"C:\Users\x\AppData\Local\Discord"), Some(2));
     // A folder holding several programs is ambiguous: offer nothing.
     assert_eq!(match_uninstall(&e, r"C:\Program Files\Epic Games"), None);
+}
+
+// ---------------------------------------------------------------- Linux
+
+#[cfg(unix)]
+#[test]
+fn cleaning_never_follows_a_symlink() {
+    let d = sandbox("symlink");
+    let precious = d.join("precious");
+    write(&precious.join("keep.txt"), 50);
+    let junk = d.join("cache");
+    fs::create_dir_all(&junk).unwrap();
+    std::os::unix::fs::symlink(&precious, junk.join("link-to-precious")).unwrap();
+
+    let (node, _) = scanner::scan(&junk, "cache".into(), &Progress::default());
+    assert_eq!(node.size, 0, "the scanner must not count the symlink target");
+
+    let rep = clean_contents(&junk, true);
+    assert_eq!(rep.failed, 0, "{:?}", rep.first_error);
+    assert!(fs::symlink_metadata(junk.join("link-to-precious")).is_err(), "the link itself should be removed");
+    assert!(precious.join("keep.txt").exists(), "files behind the link must survive");
+    fs::remove_dir_all(&d).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn hard_links_are_counted_once() {
+    let d = sandbox("hardlink");
+    let real = d.join("repo").join("object");
+    write(&real, 10_000);
+    fs::create_dir_all(d.join("app")).unwrap();
+    fs::hard_link(&real, d.join("app").join("lib.so")).unwrap();
+    write(&d.join("app").join("only-here"), 3000);
+
+    let p = Progress::default();
+    let (root, _) = scanner::scan(&d, "root".into(), &p);
+    let once = counted(&real) + counted(&d.join("app").join("only-here"));
+    assert_eq!(root.size, once, "a hard-linked file must be counted once");
+    assert_eq!(p.shared.load(std::sync::atomic::Ordering::Relaxed), counted(&real));
+    fs::remove_dir_all(&d).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn emptying_the_trash_clears_files_and_info() {
+    let d = sandbox("trash-folder");
+    let trash = d.join("Trash");
+    write(&trash.join("files").join("old.iso"), 100);
+    write(&trash.join("files").join("dir").join("x"), 100);
+    write(&trash.join("info").join("old.iso.trashinfo"), 10);
+    write(&trash.join("directorysizes"), 10);
+
+    empty_recycle_bin("/", trash.to_str().unwrap()).unwrap();
+    assert_eq!(fs::read_dir(trash.join("files")).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(trash.join("info")).unwrap().count(), 0);
+    assert!(!trash.join("directorysizes").exists());
+    fs::remove_dir_all(&d).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn mounted_drives_are_real_disks_only() {
+    let mounts = "\
+/dev/nvme0n1p3 / ext4 rw,relatime 0 0
+proc /proc proc rw 0 0
+/dev/nvme0n1p1 /boot/efi vfat rw 0 0
+/dev/nvme0n1p4 /home ext4 rw 0 0
+/dev/loop3 /snap/core22/1380 squashfs ro 0 0
+tmpfs /run tmpfs rw 0 0
+/dev/sda1 /media/bob/My\\040Drive exfat rw 0 0
+/dev/nvme0n1p3 / ext4 rw 0 0
+";
+    assert_eq!(crate::platform::mount_points(mounts), vec!["/", "/home", "/media/bob/My Drive"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn file_manager_uri_is_escaped() {
+    assert_eq!(crate::platform::file_uri("/home/bob/My Files/a,b.txt"), "file:///home/bob/My%20Files/a%2Cb.txt");
+}
+
+#[cfg(unix)]
+#[test]
+fn uninstall_matching_finds_flatpak_apps_by_folder() {
+    let entry = |name: &str, loc: &str| UninstallEntry { name: name.into(), location: loc.to_lowercase(), command: "x".into() };
+    let e = vec![
+        entry("GIMP", "/var/lib/flatpak/app/org.gimp.GIMP"),
+        entry("GIMP", "/home/bob/.var/app/org.gimp.GIMP"),
+        entry("Steam", "/home/bob/.local/share/Steam"),
+    ];
+    assert_eq!(match_uninstall(&e, "/var/lib/flatpak/app/org.gimp.GIMP"), Some(0));
+    assert_eq!(match_uninstall(&e, "/home/bob/.var/app/org.gimp.GIMP"), Some(1));
+    assert_eq!(match_uninstall(&e, "/home/bob/.local/share/Steam/steamapps/common/Other Game"), None);
 }
 
 #[test]

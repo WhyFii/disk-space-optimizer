@@ -5,16 +5,18 @@
 ### Your C: drive is full. Find out why in about 5 seconds.
 ### Free up gigabytes with one click.
 
-**A tiny, fast Windows app that scans your whole drive, finds what's eating your storage,<br>and tells you exactly what's safe to delete. Junk first.**
+**A tiny, fast Windows and Linux app that scans your whole drive, finds what's eating your storage,<br>and tells you exactly what's safe to delete. Junk first.**
 
-[![Download](https://img.shields.io/badge/⬇_Download-Windows_.exe-2ea44f?style=for-the-badge)](https://github.com/FayFuhrer/disk-space-optimizer/releases/latest/download/disk-space-optimizer.exe)
+[![Download for Windows](https://img.shields.io/badge/⬇_Download-Windows_.exe-2ea44f?style=for-the-badge)](https://github.com/WhyFii/disk-space-optimizer/releases/latest/download/disk-space-optimizer.exe)
+&nbsp;
+[![Download for Linux](https://img.shields.io/badge/⬇_Download-Linux_x86__64-2ea44f?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/WhyFii/disk-space-optimizer/releases/latest/download/disk-space-optimizer-linux-x86_64.tar.gz)
 &nbsp;
 [![Made with Rust](https://img.shields.io/badge/Made_with-Rust-orange?style=for-the-badge&logo=rust)](https://www.rust-lang.org/)
 &nbsp;
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=for-the-badge)](LICENSE)
-[![Build](https://img.shields.io/github/actions/workflow/status/FayFuhrer/disk-space-optimizer/build.yml?branch=main&style=for-the-badge&label=build)](https://github.com/FayFuhrer/disk-space-optimizer/actions/workflows/build.yml)
+[![Build](https://img.shields.io/github/actions/workflow/status/WhyFii/disk-space-optimizer/build.yml?branch=main&style=for-the-badge&label=build)](https://github.com/WhyFii/disk-space-optimizer/actions/workflows/build.yml)
 
-No install · No account · No ads · No telemetry · One ~5 MB exe · English · 简体中文 · Bahasa Indonesia · Light & dark mode
+No install · No account · No ads · No telemetry · One ~5 MB file · Windows & Linux (Pop!_OS, Ubuntu…) · English · 简体中文 · Bahasa Indonesia · Light & dark mode
 
 ![Disk Space Optimizer screenshot](docs/screenshot.png)
 
@@ -64,20 +66,26 @@ Every folder gets a colour-coded priority so you know what to do at a glance:
 
 It also spots the sneaky stuff: `hiberfil.sys` (often 6+ GB, with the exact command to reclaim it), `Windows.old` after upgrades, leftover random-hex installer folders at `C:\`, and System Restore bloat.
 
+### 🐧 On Linux
+
+The Linux version has its own rules: `~/.cache`, the Trash, browser and Flatpak app caches, Mesa/NVIDIA shader caches, Steam games and shader caches (native and Flatpak), Proton and Wine prefixes, developer caches, Docker, Snap and Flatpak storage. System junk that needs root (the **APT package cache**, old **journal logs**, **crash dumps**, the snap download cache) is cleaned with the proper system command (`apt-get clean`, `journalctl --vacuum-size=100M`…) through `pkexec`, so your system asks for your password and the app itself never runs as root. Flatpak apps and snaps get an **Uninstall** button.
+
 ## 🛡️ Built to be safe
 
 - ♻️ Junk is deleted permanently by default (apps rebuild it, and the Recycle Bin wouldn't free any space). Single files go to the **Recycle Bin** unless you choose otherwise.
 - ✅ **Every** destructive action asks for confirmation first.
 - 🔒 System folders and personal files **can't** be bulk-deleted.
-- 🔗 Junctions and symlinks are skipped, so nothing gets counted twice and nothing outside the folder gets deleted.
+- 🔗 Junctions and symlinks are skipped, and hard-linked files are counted once, so nothing gets counted twice and nothing outside the folder gets deleted. On Linux the scan stays on one file system (`/proc`, `/sys` and other mounts are skipped).
 - ☁️ OneDrive cloud-only files aren't counted (they don't use disk space).
 - 🚫 Files that are in use are skipped automatically.
 - 🧪 The delete, junction-safety and uninstaller logic is covered by automated tests.
-- 👀 100% local. It never connects to the internet.
+- 👀 Your files never leave your computer. The only network request is the daily update check, which asks GitHub for the latest version number (turn it off under **About**).
 
 ## 📥 Get it
 
-1. **[Download `disk-space-optimizer.exe`](https://github.com/FayFuhrer/disk-space-optimizer/releases/latest/download/disk-space-optimizer.exe)**
+### Windows
+
+1. **[Download `disk-space-optimizer.exe`](https://github.com/WhyFii/disk-space-optimizer/releases/latest/download/disk-space-optimizer.exe)**
 2. Double-click it. *(Windows SmartScreen may warn about an unsigned app. Click **More info → Run anyway**.)*
 3. Hit **Scan drive**.
 
@@ -85,44 +93,67 @@ It also spots the sneaky stuff: `hiberfil.sys` (often 6+ GB, with the exact comm
 
 Want it to scan as soon as it opens? Run `disk-space-optimizer.exe --scan`.
 
+### Linux (Pop!_OS, Ubuntu 22.04+ and other x86_64 distros)
+
+1. **[Download `disk-space-optimizer-linux-x86_64.tar.gz`](https://github.com/WhyFii/disk-space-optimizer/releases/latest/download/disk-space-optimizer-linux-x86_64.tar.gz)**
+2. Extract it and add it to your app menu:
+   ```sh
+   tar -xzf disk-space-optimizer-linux-x86_64.tar.gz
+   cd disk-space-optimizer-linux-x86_64
+   ./install.sh
+   ```
+   Or just run `./disk-space-optimizer` without installing. `./install.sh --uninstall` removes it again.
+3. Open **Disk Space Optimizer** and hit **Scan drive**. Pick `/home` or a USB drive from the **Drive** list if they are separate partitions.
+
+Folders only root can read are listed as "couldn't be read"; system junk is cleaned through `pkexec` (see above), so there is no need to start the app with `sudo`.
+
 ## 🛠️ Build from source
 
 ```powershell
-git clone https://github.com/FayFuhrer/disk-space-optimizer.git
+git clone https://github.com/WhyFii/disk-space-optimizer.git
 cd disk-space-optimizer
 cargo build --release
 ```
 
 Works with the standard MSVC Rust toolchain (every push is built and tested with it by [GitHub Actions](.github/workflows/build.yml), and each release's exe is built there too). With the GNU toolchain, install MinGW (`winget install BrechtSanders.WinLibs.POSIX.UCRT`) and use `.\build.ps1 -Run`.
 
-Run the tests (the second one does a real scan of `C:`):
+Run the tests (one of them does a real scan of `C:` or `/`):
 ```powershell
 cargo test --release -- --include-ignored --nocapture
+```
+
+On Linux, install the GUI build dependencies first (Pop!_OS / Ubuntu):
+```sh
+sudo apt install build-essential libxkbcommon-dev libgl1-mesa-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+cargo build --release
 ```
 
 ### Project layout
 | File | What it does |
 |---|---|
 | `src/scanner.rs` | Parallel directory scanner (rayon) |
-| `src/rules.rs` | **The brain:** all classification rules. Easy to extend. |
+| `src/rules.rs` | **The brain:** the rule engine and the Windows rules. Easy to extend. |
+| `src/rules_linux.rs` | The Linux rules |
 | `src/analysis.rs` | Turns the folder tree into a prioritised to-do list |
 | `src/winutil.rs` | Windows bits: Recycle Bin, uninstall registry, disk info |
+| `src/linuxutil.rs` | Linux bits: mounts, Trash, file manager, Flatpak/Snap, `pkexec` |
+| `src/fsutil.rs` | Cleaning and file helpers shared by both systems |
 | `src/update.rs` | Daily update check against the latest GitHub release |
 | `src/main.rs` | The UI (egui), including the treemap |
-| `src/i18n.rs` | Translation layer; `src/i18n_id.rs` holds Bahasa Indonesia |
-| `build.rs`, `assets/` | App icon and version info (`assets/make_icon.py` redraws the icon) |
+| `src/i18n.rs` | Translation layer; `src/i18n_id.rs` holds Bahasa Indonesia, `src/i18n_linux.rs` the Linux wording (Trash, file manager, root) |
+| `build.rs`, `assets/` | App icon and version info (`assets/make_icon.py` redraws the icon); `assets/linux/` has the menu entry and install script |
 
 ## 🤝 Contributing
 
 🌐 **Translations welcome!** All UI text lives in [`src/i18n.rs`](src/i18n.rs) and [`src/i18n_id.rs`](src/i18n_id.rs). Fix a translation or add a new language there, and a test makes sure nothing is left untranslated.
 
-Found a big junk folder the app doesn't recognise? **That's the most useful contribution there is.** Add a one-line rule to [`src/rules.rs`](src/rules.rs):
+Found a big junk folder the app doesn't recognise? **That's the most useful contribution there is.** Add a one-line rule to [`src/rules.rs`](src/rules.rs) (Windows) or [`src/rules_linux.rs`](src/rules_linux.rs) (Linux):
 
 ```rust
 rule(r"users\*\appdata\local\someapp\cache", Junk, "SomeApp cache", APP_CACHE_NOTE),
 ```
 
-…and open a PR, or just [open an issue](https://github.com/FayFuhrer/disk-space-optimizer/issues) with the path and what it is.
+…and open a PR, or just [open an issue](https://github.com/WhyFii/disk-space-optimizer/issues) with the path and what it is.
 
 ## ⭐ If it saved you some gigabytes…
 

@@ -10,6 +10,9 @@ const MIN_JUNK: u64 = 1024 * 1024;
 const MIN_OTHER: u64 = 20 * 1024 * 1024;
 const MAX_FILES: usize = 1000;
 
+/// Path separator of the system (`\` on Windows, `/` on Linux).
+pub const SEP: char = std::path::MAIN_SEPARATOR;
+
 pub struct Rec {
     pub path: String,
     /// Size excluding nested items that are listed separately.
@@ -43,29 +46,40 @@ impl FileRec {
 }
 
 pub fn join(parent: &str, name: &str) -> String {
-    if parent.ends_with('\\') {
+    if parent.ends_with(SEP) {
         format!("{parent}{name}")
     } else {
-        format!("{parent}\\{name}")
+        format!("{parent}{SEP}{name}")
     }
 }
 
-/// Lowercase path segments of `full` relative to `root` (e.g. "C:\").
+/// Lowercase path segments of `full` relative to `root` (e.g. "C:\" or "/").
 pub fn rel_segs(root: &str, full: &str) -> Vec<String> {
     let lower = full.to_lowercase();
     let root = root.to_lowercase();
     lower
         .strip_prefix(&root)
         .unwrap_or(&lower)
-        .split('\\')
+        .split(SEP)
         .filter(|s| !s.is_empty())
         .map(String::from)
         .collect()
 }
 
+/// Segments the rules see above the scanned folder. Windows rules are
+/// relative to the drive; Linux rules to `/`, so scanning a separate mount
+/// like `/home` still matches `home\*\...` patterns.
+fn rule_base(root_path: &str) -> Vec<String> {
+    if cfg!(windows) {
+        Vec::new()
+    } else {
+        rel_segs("/", root_path)
+    }
+}
+
 pub fn build_recs(root: &DirNode, root_path: &str) -> Vec<Rec> {
     let mut out = Vec::new();
-    let mut segs = Vec::new();
+    let mut segs = rule_base(root_path);
     for c in &root.children {
         walk(c, &join(root_path, &c.name), &mut segs, false, &mut out);
     }
@@ -125,7 +139,9 @@ pub fn build_files(mut big: Vec<BigFile>, root_path: &str) -> Vec<FileRec> {
     big.truncate(MAX_FILES);
     big.into_iter()
         .map(|f| {
-            let (cat, note, inside) = rules::classify_file(&rel_segs(root_path, &f.path));
+            let mut segs = rule_base(root_path);
+            segs.extend(rel_segs(root_path, &f.path));
+            let (cat, note, inside) = rules::classify_file(&segs);
             FileRec { path: f.path, size: f.size, cat, note, inside }
         })
         .collect()
@@ -150,14 +166,15 @@ pub fn fmt_size(b: u64) -> String {
 mod tests {
     use super::*;
     use crate::scanner::{scan, Progress};
+    use rules::Special;
 
     fn segs(p: &str) -> Vec<String> {
-        p.split(['\\']).map(str::to_lowercase).collect()
+        p.split(['\\', '/']).filter(|s| !s.is_empty()).map(str::to_lowercase).collect()
     }
 
     #[test]
     fn classifies_known_paths() {
-        let cat = |p: &str| rules::effective(&segs(p)).map(|m| m.cat);
+        let cat = |p: &str| rules::effective_in(rules::windows(), &segs(p)).map(|m| m.cat);
         assert_eq!(cat(r"Users\bob\AppData\Local\Temp"), Some(Category::Junk));
         assert_eq!(cat(r"Users\bob\AppData\Local\Google\Chrome\User Data\Default\Cache"), Some(Category::Junk));
         assert_eq!(cat(r"Program Files (x86)\Steam\steamapps\common\Portal 2"), Some(Category::NonEssential));
@@ -173,16 +190,53 @@ mod tests {
         assert_eq!(cat(r"Users"), None);
     }
 
-    /// Real scan of C:\. Run with: cargo test --release -- --ignored --nocapture
+    #[test]
+    fn classifies_known_linux_paths() {
+        let t = &crate::rules_linux::LINUX;
+        let m = |p: &str| rules::effective_in(t, &segs(p));
+        let cat = |p: &str| m(p).map(|m| m.cat);
+        let special = |p: &str| m(p).map(|m| m.special);
+        assert_eq!(cat("/home/bob/.cache/google-chrome/Default/Cache"), Some(Category::Junk));
+        assert_eq!(m("/home/bob/.cache/some-app").map(|m| m.label.key), Some("Cache: {0}"));
+        assert_eq!(special("/home/bob/.local/share/Trash"), Some(Special::EmptyRecycleBin));
+        assert_eq!(special("/var/cache/apt/archives"), Some(Special::Run("apt-get clean")));
+        assert_eq!(cat("/var/log/journal"), Some(Category::Junk));
+        assert_eq!(cat("/var/log/syslog.1"), Some(Category::System));
+        assert_eq!(cat("/home/bob/.local/share/Steam/steamapps/common/Portal 2"), Some(Category::NonEssential));
+        assert_eq!(cat("/home/bob/.local/share/Steam/steamapps/shadercache"), Some(Category::Junk));
+        assert_eq!(cat("/home/bob/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Dota 2"), Some(Category::NonEssential));
+        assert_eq!(cat("/home/bob/.var/app/com.discordapp.Discord"), Some(Category::NonEssential));
+        assert_eq!(cat("/home/bob/.var/app/org.gimp.GIMP/cache"), Some(Category::Junk));
+        assert_eq!(cat("/home/bob/.config/Code/Cache"), Some(Category::Junk));
+        assert_eq!(cat("/home/bob/.config/dconf"), Some(Category::System));
+        assert_eq!(cat("/opt/google"), Some(Category::OtherProgram));
+        assert_eq!(cat("/var/lib/flatpak/app/org.gimp.GIMP"), Some(Category::OtherProgram));
+        assert_eq!(cat("/var/lib/flatpak/runtime"), Some(Category::System));
+        assert_eq!(cat("/home/bob/Downloads"), Some(Category::Personal));
+        assert_eq!(cat("/home/bob/.rustup"), Some(Category::OtherProgram));
+        assert_eq!(cat("/home/bob/Projects"), Some(Category::Personal));
+        assert_eq!(cat("/home/bob/projects/app/node_modules"), Some(Category::Junk));
+        assert_ne!(cat("/home/bob/.vscode/extensions/x/node_modules"), Some(Category::Junk));
+        assert_eq!(cat("/usr/lib/x86_64-linux-gnu"), Some(Category::System));
+        assert_eq!(cat("/boot"), Some(Category::System));
+        assert_eq!(cat("/tmp"), Some(Category::System));
+        assert_eq!(cat("/home"), None);
+        // Big files: installers in Downloads, the swap file at the root.
+        assert_eq!(rules::classify_file_in(t, &segs("/home/bob/Downloads/pop-os_24.04.iso")).0, Category::Personal);
+        assert_eq!(rules::classify_file_in(t, &segs("/swapfile")).0, Category::System);
+    }
+
+    /// Real scan of C:\ (Windows) or / (Linux). Run with: cargo test --release -- --ignored --nocapture
     #[test]
     #[ignore]
     fn scan_c_drive() {
         let t = std::time::Instant::now();
-        let p = Progress::for_root(std::path::Path::new("C:\\"));
-        let (root, big) = scan(std::path::Path::new("C:\\"), "C:\\".into(), &p);
-        println!("WinSxS hard links counted once: {}", fmt_size(p.shared.load(std::sync::atomic::Ordering::Relaxed)));
-        let recs = build_recs(&root, "C:\\");
-        let files = build_files(big, "C:\\");
+        let drive = crate::platform::DEFAULT_ROOT;
+        let p = Progress::for_root(std::path::Path::new(drive));
+        let (root, big) = scan(std::path::Path::new(drive), drive.into(), &p);
+        println!("Hard links counted once: {}", fmt_size(p.shared.load(std::sync::atomic::Ordering::Relaxed)));
+        let recs = build_recs(&root, drive);
+        let files = build_files(big, drive);
         println!("scanned {} in {:?}, {} files, {} denied dirs", fmt_size(root.size), t.elapsed(),
             root.files, p.denied.load(std::sync::atomic::Ordering::Relaxed));
         for cat in Category::ALL {

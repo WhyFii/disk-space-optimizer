@@ -21,8 +21,8 @@ fn embed() -> std::io::Result<()> {
     res.set_icon(icon.to_str().unwrap())
         .set("ProductName", "Disk Space Optimizer")
         .set("FileDescription", "Disk Space Optimizer")
-        .set("CompanyName", "FayFuhrer")
-        .set("LegalCopyright", "Copyright (c) 2026 FayFuhrer. MIT License.")
+        .set("CompanyName", "WhyFii")
+        .set("LegalCopyright", "Copyright (c) 2026 WhyFii. MIT License.")
         .set("OriginalFilename", "disk-space-optimizer.exe");
 
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("gnu") {
