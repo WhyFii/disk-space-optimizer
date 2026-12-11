@@ -1,8 +1,13 @@
 //! Classification rules: decide how safe a folder is to delete.
 //!
-//! Patterns are lowercase paths relative to the drive root, `\`-separated.
-//! A segment `*` matches any one folder, `abc*` matches names starting with
-//! "abc", and a leading `**\` lets the pattern match at any depth.
+//! Patterns are lowercase paths relative to the drive root (Windows) or to
+//! `/` (Linux), written `\`-separated on both. A segment `*` matches any one
+//! folder, `abc*` matches names starting with "abc", and a leading `**\`
+//! lets the pattern match at any depth.
+//!
+//! Each platform has its own [`Tables`]: `WINDOWS` below and
+//! `rules_linux::LINUX`. Both are compiled everywhere so their texts and
+//! classifications can be tested on either system.
 
 use crate::i18n::{tr, trf};
 use eframe::egui::Color32;
@@ -108,12 +113,12 @@ impl Label {
 }
 
 /// Marks a label template with a `{0}` argument (lets the translation test find it).
-fn lbl(key: &'static str, arg: &str) -> Label {
+pub(crate) fn lbl(key: &'static str, arg: &str) -> Label {
     Label { key, arg: Some(arg.to_string()) }
 }
 
 /// Marks a note string as translatable (lets the translation test find it).
-const fn note(s: &'static str) -> &'static str {
+pub(crate) const fn note(s: &'static str) -> &'static str {
     s
 }
 
@@ -122,6 +127,9 @@ pub enum Special {
     None,
     EmptyRecycleBin,
     DiskCleanup,
+    /// Junk that needs root: cleaned by running this shell command with
+    /// `pkexec` (Linux), e.g. `apt-get clean`.
+    Run(&'static str),
 }
 
 pub struct Rule {
@@ -132,24 +140,85 @@ pub struct Rule {
     pub special: Special,
 }
 
-const fn rule(pat: &'static str, cat: Category, label: &'static str, note: &'static str) -> Rule {
+pub(crate) const fn rule(pat: &'static str, cat: Category, label: &'static str, note: &'static str) -> Rule {
     Rule { pat, cat, label, note, special: Special::None }
 }
 
-const fn special(pat: &'static str, label: &'static str, note: &'static str, special: Special) -> Rule {
+pub(crate) const fn special(pat: &'static str, label: &'static str, note: &'static str, special: Special) -> Rule {
     Rule { pat, cat: Category::Junk, label, note, special }
+}
+
+/// Everything that differs between platforms: rules, folder roles and the
+/// advice shown for folders no explicit rule matches.
+pub struct Tables {
+    /// First match wins, so specific patterns come before general ones.
+    pub rules: &'static [Rule],
+    /// Folders that are only containers: never listed themselves, we look inside.
+    pub containers: &'static [&'static str],
+    /// Children of these are installed programs.
+    pub program_roots: &'static [&'static str],
+    /// Children of these are per-app data folders.
+    pub appdata_roots: &'static [&'static str],
+    /// Children of these are app caches (Linux `~/.cache`).
+    pub cache_roots: &'static [&'static str],
+    /// Folder-name prefixes of programs the system doesn't need.
+    pub nonessential_names: &'static [&'static str],
+    /// Exact folder names of system components and shared runtimes.
+    pub system_names: &'static [&'static str],
+    /// First path segment of user profiles (`users` / `home`).
+    pub home_root: &'static str,
+    /// A `node_modules` below one of these folders belongs to an installed app.
+    pub app_markers: &'static [&'static str],
+    pub notes: Notes,
+}
+
+/// English advice for folders matched only by a folder role.
+pub struct Notes {
+    pub system: &'static str,
+    pub nonessential: &'static str,
+    pub program: &'static str,
+    pub appdata: &'static str,
+    pub cache: &'static str,
+}
+
+/// The tables for the system the app runs on.
+pub fn active() -> &'static Tables {
+    if cfg!(windows) {
+        &WINDOWS
+    } else {
+        &crate::rules_linux::LINUX
+    }
 }
 
 use Category::*;
 
-const BROWSER_NOTE: &str = "Browser cache. Safe to delete; pages just load a bit slower the first time. Close the browser first for best results.";
-const APP_CACHE_NOTE: &str = "Cache folder of an app. Safe to delete; the app rebuilds it. Close the app first.";
-const SHADER_NOTE: &str = "Graphics shader cache. Rebuilt automatically by games (first launch may stutter briefly).";
-const DEV_NOTE: &str = "Developer package cache. Safe to delete; packages are re-downloaded when a project needs them.";
+pub(crate) const BROWSER_NOTE: &str = "Browser cache. Safe to delete; pages just load a bit slower the first time. Close the browser first for best results.";
+pub(crate) const APP_CACHE_NOTE: &str = "Cache folder of an app. Safe to delete; the app rebuilds it. Close the app first.";
+pub(crate) const SHADER_NOTE: &str = "Graphics shader cache. Rebuilt automatically by games (first launch may stutter briefly).";
+pub(crate) const DEV_NOTE: &str = "Developer package cache. Safe to delete; packages are re-downloaded when a project needs them.";
 const UPGRADE_NOTE: &str = "Leftovers from a Windows upgrade/installation. Remove with Disk Cleanup → 'Clean up system files'.";
 
+static WINDOWS: Tables = Tables {
+    rules: WIN_RULES,
+    containers: WIN_CONTAINERS,
+    program_roots: WIN_PROGRAM_ROOTS,
+    appdata_roots: WIN_APPDATA_ROOTS,
+    cache_roots: &[],
+    nonessential_names: WIN_NONESSENTIAL_NAMES,
+    system_names: WIN_SYSTEM_NAMES,
+    home_root: "users",
+    app_markers: &["appdata"],
+    notes: Notes {
+        system: note("Part of Windows, drivers or shared runtimes. Keep it."),
+        nonessential: note("Not required by Windows. If you don't use it, uninstall it (button below or Settings → Apps) instead of deleting the folder."),
+        program: note("Installed software. Check whether you still use it, and uninstall it properly instead of deleting the folder."),
+        appdata: note("Settings and data stored by an app. Usually removed when that app is uninstalled; deleting it by hand can reset or break the app."),
+        cache: APP_CACHE_NOTE,
+    },
+};
+
 /// First match wins, so put specific patterns before general ones.
-static RULES: &[Rule] = &[
+static WIN_RULES: &[Rule] = &[
     // ---------------- Junk: temp files & caches ----------------
     special(r"$recycle.bin", "Recycle Bin", "Files you already deleted. Emptying the Recycle Bin frees this space for good.", Special::EmptyRecycleBin),
     rule(r"windows\temp", Junk, "Windows temp files", "Temporary files from installers and Windows services. Files in use are skipped. Needs administrator rights."),
@@ -267,7 +336,7 @@ static RULES: &[Rule] = &[
 ];
 
 /// Folders that are only containers: never listed themselves, we look inside.
-static CONTAINERS: &[&str] = &[
+static WIN_CONTAINERS: &[&str] = &[
     r"users",
     r"users\*",
     r"users\*\appdata",
@@ -281,9 +350,9 @@ static CONTAINERS: &[&str] = &[
 ];
 
 /// Children of these are installed programs.
-static PROGRAM_ROOTS: &[&str] = &[r"program files", r"program files (x86)", r"users\*\appdata\local\programs"];
+static WIN_PROGRAM_ROOTS: &[&str] = &[r"program files", r"program files (x86)", r"users\*\appdata\local\programs"];
 /// Children of these are per-app data folders.
-static APPDATA_ROOTS: &[&str] = &[
+static WIN_APPDATA_ROOTS: &[&str] = &[
     r"programdata",
     r"users\*\appdata\local",
     r"users\*\appdata\roaming",
@@ -292,7 +361,7 @@ static APPDATA_ROOTS: &[&str] = &[
 
 /// Folder-name prefixes of programs Windows doesn't need (games, launchers,
 /// entertainment, chat, trial antivirus, OEM bloat...).
-static NONESSENTIAL_NAMES: &[&str] = &[
+static WIN_NONESSENTIAL_NAMES: &[&str] = &[
     "steam", "epic games", "epicgameslauncher", "riot games", "gog galaxy", "ubisoft", "ea games",
     "ea desktop", "electronic arts", "origin", "battle.net", "blizzard", "rockstar games", "minecraft",
     "roblox", "overwolf", "medal", "bluestacks", "ldplayer", "nox", "spotify", "discord", "zoom",
@@ -302,7 +371,7 @@ static NONESSENTIAL_NAMES: &[&str] = &[
 ];
 
 /// Exact folder names that belong to Windows, drivers or shared runtimes.
-static SYSTEM_NAMES: &[&str] = &[
+static WIN_SYSTEM_NAMES: &[&str] = &[
     "common files", "windows defender", "windows defender advanced threat protection", "windows mail",
     "windows media player", "windows multimedia platform", "windows nt", "windows photo viewer",
     "windows portable devices", "windows security", "windows sidebar", "windowsapps",
@@ -352,16 +421,26 @@ struct Compiled {
     containers: Vec<Pat>,
     program_roots: Vec<Pat>,
     appdata_roots: Vec<Pat>,
+    cache_roots: Vec<Pat>,
 }
 
-fn compiled() -> &'static Compiled {
-    static C: OnceLock<Compiled> = OnceLock::new();
-    C.get_or_init(|| Compiled {
-        rules: RULES.iter().map(|r| compile(r.pat)).collect(),
-        containers: CONTAINERS.iter().map(|p| compile(p)).collect(),
-        program_roots: PROGRAM_ROOTS.iter().map(|p| compile(p)).collect(),
-        appdata_roots: APPDATA_ROOTS.iter().map(|p| compile(p)).collect(),
-    })
+fn compile_all(t: &Tables) -> Compiled {
+    let pats = |list: &[&'static str]| list.iter().map(|p| compile(p)).collect();
+    Compiled {
+        rules: t.rules.iter().map(|r| compile(r.pat)).collect(),
+        containers: pats(t.containers),
+        program_roots: pats(t.program_roots),
+        appdata_roots: pats(t.appdata_roots),
+        cache_roots: pats(t.cache_roots),
+    }
+}
+
+/// Compiled patterns of `t` (one cache per table).
+fn compiled(t: &'static Tables) -> &'static Compiled {
+    static WIN: OnceLock<Compiled> = OnceLock::new();
+    static LINUX: OnceLock<Compiled> = OnceLock::new();
+    let cell = if std::ptr::eq(t, &WINDOWS) { &WIN } else { &LINUX };
+    cell.get_or_init(|| compile_all(t))
 }
 
 pub struct Match {
@@ -381,18 +460,22 @@ fn fallback(cat: Category, label: Label, note: &'static str) -> Option<Match> {
 /// Classify a folder. `segs` are its lowercase path segments relative to the
 /// drive root; `name` is its original-case folder name (for labels).
 pub fn classify(segs: &[String], name: &str) -> Option<Match> {
+    classify_in(active(), segs, name)
+}
+
+pub fn classify_in(t: &'static Tables, segs: &[String], name: &str) -> Option<Match> {
     if segs.is_empty() {
         return None;
     }
-    let c = compiled();
+    let c = compiled(t);
     for (i, p) in c.rules.iter().enumerate() {
         if !p.matches(segs) {
             continue;
         }
-        let r = &RULES[i];
+        let r = &t.rules[i];
         // node_modules inside installed apps is part of the app, not a dev project.
         if r.pat.ends_with("node_modules")
-            && (segs[0] != "users" || segs.iter().any(|s| s == "appdata"))
+            && (segs[0] != t.home_root || segs.iter().any(|s| t.app_markers.contains(&s.as_str())))
         {
             continue;
         }
@@ -410,25 +493,20 @@ pub fn classify(segs: &[String], name: &str) -> Option<Match> {
 
     let last = segs.last().unwrap().as_str();
     let parent = &segs[..segs.len() - 1];
+    if c.cache_roots.iter().any(|p| p.matches(parent)) {
+        return fallback(Junk, lbl("Cache: {0}", name), t.notes.cache);
+    }
     let is_program = c.program_roots.iter().any(|p| p.matches(parent));
     let is_appdata = c.appdata_roots.iter().any(|p| p.matches(parent));
     if is_program || is_appdata {
-        if SYSTEM_NAMES.contains(&last) {
-            return fallback(System, lbl("System component: {0}", name), note("Part of Windows, drivers or shared runtimes. Keep it."));
+        if t.system_names.contains(&last) {
+            return fallback(System, lbl("System component: {0}", name), t.notes.system);
         }
         let label = if is_program { lbl("Program: {0}", name) } else { lbl("App data: {0}", name) };
-        if NONESSENTIAL_NAMES.iter().any(|n| last.starts_with(n)) {
-            return fallback(
-                NonEssential,
-                label,
-                note("Not required by Windows. If you don't use it, uninstall it (button below or Settings → Apps) instead of deleting the folder."),
-            );
+        if t.nonessential_names.iter().any(|n| last.starts_with(n)) {
+            return fallback(NonEssential, label, t.notes.nonessential);
         }
-        return if is_program {
-            fallback(OtherProgram, label, note("Installed software. Check whether you still use it, and uninstall it properly instead of deleting the folder."))
-        } else {
-            fallback(OtherProgram, label, note("Settings and data stored by an app. Usually removed when that app is uninstalled; deleting it by hand can reset or break the app."))
-        };
+        return fallback(OtherProgram, label, if is_program { t.notes.program } else { t.notes.appdata });
     }
     if segs.len() == 1 {
         if last.len() >= 16 && last.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -436,10 +514,10 @@ pub fn classify(segs: &[String], name: &str) -> Option<Match> {
         }
         return fallback(OtherProgram, lbl("Folder: {0}", name), note("A folder at the top of the drive that the rules don't recognise. Check what created it before removing it."));
     }
-    if segs.len() == 3 && segs[0] == "users" && last.starts_with('.') {
+    if segs.len() == 3 && segs[0] == t.home_root && last.starts_with('.') {
         return fallback(OtherProgram, lbl("Tool data: {0}", name), note("Settings, toolchains or caches of a developer tool or app (dot-folder). Removing it uninstalls or resets that tool."));
     }
-    if segs.len() == 3 && segs[0] == "users" {
+    if segs.len() == 3 && segs[0] == t.home_root {
         return fallback(Personal, lbl("User folder: {0}", name), note("A folder in your user profile. Review its contents yourself."));
     }
     None
@@ -447,12 +525,20 @@ pub fn classify(segs: &[String], name: &str) -> Option<Match> {
 
 /// Category of a path, using the nearest classified ancestor.
 pub fn effective(segs: &[String]) -> Option<Match> {
-    (1..=segs.len()).rev().find_map(|k| classify(&segs[..k], &segs[k - 1]))
+    effective_in(active(), segs)
+}
+
+pub(crate) fn effective_in(t: &'static Tables, segs: &[String]) -> Option<Match> {
+    (1..=segs.len()).rev().find_map(|k| classify_in(t, &segs[..k], &segs[k - 1]))
 }
 
 /// Category and advice for a single large file: (category, English note,
 /// classified parent folder if the note is "Inside: {0}").
 pub fn classify_file(segs: &[String]) -> (Category, &'static str, Option<Label>) {
+    classify_file_in(active(), segs)
+}
+
+pub fn classify_file_in(t: &'static Tables, segs: &[String]) -> (Category, &'static str, Option<Label>) {
     let name = segs.last().map(String::as_str).unwrap_or("");
     match name {
         "hiberfil.sys" if segs.len() == 1 => {
@@ -462,21 +548,34 @@ pub fn classify_file(segs: &[String]) -> (Category, &'static str, Option<Label>)
             return (System, note("Virtual memory file. Can be resized under System → Advanced system settings → Performance → Virtual memory."), None)
         }
         "memory.dmp" => return (Junk, note("Crash dump from a past system crash. Safe to delete."), None),
+        "swapfile" | "swap.img" if segs.len() == 1 => {
+            return (System, note("Swap file (virtual memory) used by Linux. Keep it; resize it only if you know how."), None)
+        }
         _ => {}
     }
     let ext = name.rsplit('.').next().unwrap_or("");
-    let in_downloads = segs.len() > 2 && segs[0] == "users" && segs[2] == "downloads";
-    if in_downloads && ["iso", "zip", "rar", "7z", "exe", "msi", "tar", "gz"].contains(&ext) {
+    let in_downloads = segs.len() > 2 && segs[0] == t.home_root && segs[2] == "downloads";
+    let installer = ["iso", "zip", "rar", "7z", "exe", "msi", "tar", "gz", "tgz", "xz", "zst", "bz2", "deb", "rpm", "appimage", "run"];
+    if in_downloads && installer.contains(&ext) {
         return (Personal, note("Installer or archive in Downloads. Usually safe to delete once installed/extracted."), None);
     }
-    match effective(&segs[..segs.len().saturating_sub(1)]) {
+    match effective_in(t, &segs[..segs.len().saturating_sub(1)]) {
         Some(m) => (m.cat, note("Inside: {0}"), Some(m.label)),
         None => (OtherProgram, note("Not recognised. Check what it is before deleting."), None),
     }
 }
 
-/// All rule labels and notes (for the translation coverage test).
+/// All rule labels and notes of both platforms (for the translation coverage test).
 #[cfg(test)]
 pub fn rule_texts() -> Vec<&'static str> {
-    RULES.iter().flat_map(|r| [r.label, r.note]).collect()
+    [&WINDOWS, &crate::rules_linux::LINUX]
+        .iter()
+        .flat_map(|t| t.rules.iter().flat_map(|r| [r.label, r.note]).chain([t.notes.system, t.notes.nonessential, t.notes.program, t.notes.appdata, t.notes.cache]))
+        .collect()
+}
+
+/// The Windows tables, for tests that classify Windows paths on any system.
+#[cfg(test)]
+pub fn windows() -> &'static Tables {
+    &WINDOWS
 }

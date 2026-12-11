@@ -1,11 +1,18 @@
-//! Small Windows helpers: disk info, admin check, Explorer, uninstallers, cleaning.
+//! Windows platform layer: disk info, admin check, Explorer, Recycle Bin,
+//! uninstallers from the registry. `linuxutil.rs` has the same functions for Linux.
 
+pub use crate::fsutil::*;
+use crate::i18n::Lang;
 use std::ffi::OsStr;
-use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// Drive selected at start-up when it exists.
+pub const DEFAULT_ROOT: &str = "C:\\";
+/// The app can restart itself with administrator rights (UAC).
+pub const CAN_RELAUNCH_ADMIN: bool = true;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -90,14 +97,21 @@ pub fn list_drives() -> Vec<String> {
         .collect()
 }
 
-/// True if Windows' display language is Simplified Chinese (zh-CN or zh-SG).
-/// The Windows display language as a LANGID (e.g. 0x0804 Simplified Chinese).
-pub fn system_ui_langid() -> u16 {
+/// The UI language that matches Windows' display language, if we have it.
+pub fn system_lang() -> Option<Lang> {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetUserDefaultUILanguage() -> u16;
     }
-    unsafe { GetUserDefaultUILanguage() }
+    Lang::from_windows_langid(unsafe { GetUserDefaultUILanguage() })
+}
+
+/// Fonts with CJK glyphs, one group per script; the first file found in each
+/// group is used (YaHei/SimSun for Chinese, Yu Gothic for Japanese, Malgun for Korean).
+pub fn fallback_fonts() -> Vec<Vec<PathBuf>> {
+    let dir = std::env::var_os("WINDIR").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from).join("Fonts");
+    let groups: [&[&str]; 3] = [&["msyh.ttc", "msyh.ttf", "simsun.ttc", "simhei.ttf"], &["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"], &["malgun.ttf", "gulim.ttc"]];
+    groups.iter().map(|g| g.iter().map(|f| dir.join(f)).collect()).collect()
 }
 
 pub fn is_admin() -> bool {
@@ -115,35 +129,6 @@ pub fn open_in_explorer(path: &str, select: bool) {
 /// Opens a URL or protocol link (e.g. `steam://...`) with its registered handler.
 pub fn open_url(url: &str) {
     let _ = Command::new("rundll32").arg("url.dll,FileProtocolHandler").arg(url).spawn();
-}
-
-/// The Steam app id of a game folder like `...\steamapps\common\Portal 2`,
-/// read from the library's `appmanifest_<id>.acf` whose `installdir` matches.
-pub fn steam_app_id(path: &str) -> Option<u32> {
-    // ASCII lowercase keeps byte offsets identical to `path`.
-    let lower = path.to_ascii_lowercase();
-    let at = lower.find("\\steamapps\\common\\")?;
-    let library = Path::new(&path[..at + "\\steamapps".len()]);
-    let install_dir = path[at + "\\steamapps\\common\\".len()..].split('\\').next()?;
-    if install_dir.is_empty() {
-        return None;
-    }
-    for entry in std::fs::read_dir(library).ok()?.flatten() {
-        let name = entry.file_name().to_string_lossy().to_lowercase();
-        let Some(id) = name.strip_prefix("appmanifest_").and_then(|n| n.strip_suffix(".acf")).and_then(|n| n.parse().ok()) else {
-            continue;
-        };
-        let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
-        let matches = text.lines().any(|l| {
-            let parts: Vec<&str> = l.split('"').collect();
-            // A line looks like: \t"installdir"\t\t"Portal 2"
-            parts.len() >= 4 && parts[1].eq_ignore_ascii_case("installdir") && parts[3].eq_ignore_ascii_case(install_dir)
-        });
-        if matches {
-            return Some(id);
-        }
-    }
-    None
 }
 
 pub fn open_installed_apps() {
@@ -167,7 +152,8 @@ pub fn relaunch_as_admin() -> bool {
         .unwrap_or(false)
 }
 
-pub fn empty_recycle_bin(drive: &str) -> Result<(), String> {
+/// Empties the Recycle Bin of `drive` (`_folder` is the `$Recycle.Bin` folder itself).
+pub fn empty_recycle_bin(drive: &str, _folder: &str) -> Result<(), String> {
     let w = wide(drive);
     // SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND (we confirm in our own UI)
     let hr = unsafe { SHEmptyRecycleBinW(0, w.as_ptr(), 0x7) };
@@ -179,117 +165,7 @@ pub fn empty_recycle_bin(drive: &str) -> Result<(), String> {
     }
 }
 
-#[derive(Default)]
-pub struct CleanReport {
-    pub removed: u64,
-    pub failed: u64,
-    pub first_error: Option<String>,
-}
-
-impl CleanReport {
-    fn fail(&mut self, msg: String) {
-        self.failed += 1;
-        self.first_error.get_or_insert(msg);
-    }
-}
-
-/// Deletes everything inside `dir` (the folder itself stays). Locked files are skipped.
-pub fn clean_contents(dir: &Path, permanent: bool) -> CleanReport {
-    let mut rep = CleanReport::default();
-    let rd = match fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(e) => {
-            rep.fail(format!("{}: {e}", dir.display()));
-            return rep;
-        }
-    };
-    for e in rd.flatten() {
-        let p = e.path();
-        let Ok(ft) = e.file_type() else { continue };
-        if permanent {
-            if ft.is_symlink() {
-                remove_link(&p, &mut rep);
-            } else if ft.is_dir() {
-                remove_tree(&p, &mut rep);
-            } else {
-                remove_file(&p, &mut rep);
-            }
-        } else {
-            match trash::delete(&p) {
-                Ok(()) => rep.removed += 1,
-                Err(err) => rep.fail(format!("{}: {err}", p.display())),
-            }
-        }
-    }
-    rep
-}
-
-pub fn delete_file(path: &Path, permanent: bool) -> Result<(), String> {
-    if permanent {
-        let mut rep = CleanReport::default();
-        remove_file(path, &mut rep);
-        rep.first_error.map_or(Ok(()), Err)
-    } else {
-        trash::delete(path).map_err(|e| e.to_string())
-    }
-}
-
-fn remove_link(p: &Path, rep: &mut CleanReport) {
-    match fs::remove_dir(p).or_else(|_| fs::remove_file(p)) {
-        Ok(()) => rep.removed += 1,
-        Err(e) => rep.fail(format!("{}: {e}", p.display())),
-    }
-}
-
-fn remove_tree(dir: &Path, rep: &mut CleanReport) {
-    if let Ok(rd) = fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            let Ok(ft) = e.file_type() else { continue };
-            if ft.is_symlink() {
-                remove_link(&p, rep);
-            } else if ft.is_dir() {
-                remove_tree(&p, rep);
-            } else {
-                remove_file(&p, rep);
-            }
-        }
-    }
-    // Fails harmlessly if a locked file kept the folder non-empty.
-    let _ = fs::remove_dir(dir);
-}
-
-fn remove_file(p: &Path, rep: &mut CleanReport) {
-    let err = match fs::remove_file(p) {
-        Ok(()) => {
-            rep.removed += 1;
-            return;
-        }
-        Err(e) => e,
-    };
-    // Read-only files can't be deleted until the flag is cleared.
-    if let Ok(md) = fs::metadata(p) {
-        let mut perm = md.permissions();
-        if perm.readonly() {
-            #[allow(clippy::permissions_set_readonly_false)]
-            perm.set_readonly(false);
-            if fs::set_permissions(p, perm).is_ok() && fs::remove_file(p).is_ok() {
-                rep.removed += 1;
-                return;
-            }
-        }
-    }
-    rep.fail(format!("{}: {err}", p.display()));
-}
-
 // ---------------- Installed programs (registry) ----------------
-
-pub struct UninstallEntry {
-    pub name: String,
-    /// Normalised lowercase install folder, may be empty.
-    pub location: String,
-    pub command: String,
-}
 
 pub fn read_uninstall_entries() -> Vec<UninstallEntry> {
     use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
@@ -320,34 +196,6 @@ pub fn read_uninstall_entries() -> Vec<UninstallEntry> {
     out
 }
 
-/// Find the registered program installed in `path`.
-pub fn match_uninstall(entries: &[UninstallEntry], path: &str) -> Option<usize> {
-    let p = path.to_lowercase();
-    if let Some(i) = entries.iter().position(|e| !e.location.is_empty() && e.location == p) {
-        return Some(i);
-    }
-    let unique = |mut it: Box<dyn Iterator<Item = usize> + '_>| {
-        let first = it.next()?;
-        it.next().is_none().then_some(first)
-    };
-    let prefix = format!("{p}\\");
-    if let Some(i) = unique(Box::new(
-        entries.iter().enumerate().filter(|(_, e)| e.location.starts_with(&prefix)).map(|(i, _)| i),
-    )) {
-        return Some(i);
-    }
-    let name = p.rsplit('\\').next().unwrap_or("");
-    if name.len() < 4 {
-        return None;
-    }
-    if let Some(i) = entries.iter().position(|e| e.name.to_lowercase() == name) {
-        return Some(i);
-    }
-    unique(Box::new(
-        entries.iter().enumerate().filter(|(_, e)| e.name.to_lowercase().starts_with(name)).map(|(i, _)| i),
-    ))
-}
-
 pub fn run_uninstaller(command: &str) -> std::io::Result<()> {
     // /S makes cmd strip only the outer quotes, keeping quoted exe paths intact.
     Command::new("cmd")
@@ -355,4 +203,10 @@ pub fn run_uninstaller(command: &str) -> std::io::Result<()> {
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map(|_| ())
+}
+
+/// Runs a system cleanup command as administrator. Not used on Windows
+/// (no Windows rule needs it), kept so both platforms share one interface.
+pub fn run_privileged(_command: &str) -> Result<(), String> {
+    Err("not supported on Windows".into())
 }

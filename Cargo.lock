@@ -786,6 +786,7 @@ version = "0.4.0"
 dependencies = [
  "eframe",
  "egui_extras",
+ "libc",
  "rayon",
  "trash",
  "winreg",

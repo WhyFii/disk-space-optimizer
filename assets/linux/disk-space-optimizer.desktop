@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Disk Space Optimizer
+Name[zh_CN]=磁盘空间优化器
+Name[id]=Disk Space Optimizer
+Comment=See what is using your disk space and clean up junk safely
+Comment[zh_CN]=查看磁盘空间被什么占用，并安全清理垃圾文件
+Comment[id]=Lihat apa yang memakai ruang disk dan bersihkan sampah dengan aman
+Exec=disk-space-optimizer
+Icon=disk-space-optimizer
+Terminal=false
+Categories=Utility;System;Filesystem;
+Keywords=disk;storage;space;clean;junk;cache;
+StartupWMClass=disk-space-optimizer

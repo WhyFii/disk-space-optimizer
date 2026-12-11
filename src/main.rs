@@ -1,17 +1,23 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod analysis;
+mod fsutil;
 mod i18n;
 mod i18n_id;
+mod i18n_linux;
+/// Windows or Linux specifics behind one interface.
+#[cfg_attr(windows, path = "winutil.rs")]
+#[cfg_attr(not(windows), path = "linuxutil.rs")]
+mod platform;
 mod rules;
+mod rules_linux;
 mod scanner;
-mod winutil;
 
 #[cfg(test)]
 mod tests;
 mod update;
 
-use analysis::{fmt_size, rel_segs, FileRec, Rec};
+use analysis::{fmt_size, rel_segs, FileRec, Rec, SEP};
 use eframe::egui::{self, Align, Align2, Color32, Layout, RichText, ThemePreference};
 use egui_extras::{Column, TableBuilder};
 use i18n::{tr, trf, Lang};
@@ -22,7 +28,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use winutil::{CleanReport, UninstallEntry};
+use platform::{CleanReport, UninstallEntry};
 
 fn main() -> eframe::Result<()> {
     let threads = std::thread::available_parallelism().map_or(8, |n| n.get() * 2).max(8);
@@ -36,6 +42,8 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(tr("Disk Space Optimizer"))
+            // Wayland matches the window to its .desktop entry (dock icon) by this id.
+            .with_app_id("disk-space-optimizer")
             .with_inner_size([1320.0, 820.0])
             .with_min_inner_size([960.0, 560.0])
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default()),
@@ -65,7 +73,7 @@ impl Settings {
     }
 
     fn load() -> Self {
-        let default_lang = Lang::from_windows_langid(winutil::system_ui_langid()).unwrap_or(Lang::En);
+        let default_lang = platform::system_lang().unwrap_or(Lang::En);
         let mut s = Settings {
             theme: ThemePreference::System,
             lang: default_lang,
@@ -111,14 +119,11 @@ impl Settings {
 }
 
 /// egui's built-in fonts have no CJK glyphs, so Chinese/Japanese/Korean
-/// folder names would show as boxes. Add the fonts that ship with Windows as
-/// fallbacks (YaHei/SimSun for Chinese, Yu Gothic for Japanese, Malgun for Korean).
+/// folder names would show as boxes. Add the system's CJK fonts as fallbacks.
 fn install_fallback_fonts(ctx: &egui::Context) {
-    let fonts_dir = std::env::var_os("WINDIR").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from).join("Fonts");
-    let groups: [&[&str]; 3] = [&["msyh.ttc", "msyh.ttf", "simsun.ttc", "simhei.ttf"], &["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"], &["malgun.ttf", "gulim.ttc"]];
     let mut defs = egui::FontDefinitions::default();
-    for (gi, group) in groups.iter().enumerate() {
-        let Some(bytes) = group.iter().find_map(|f| std::fs::read(fonts_dir.join(f)).ok()) else { continue };
+    for (gi, group) in platform::fallback_fonts().iter().enumerate() {
+        let Some(bytes) = group.iter().find_map(|f| std::fs::read(f).ok()) else { continue };
         let name = format!("fallback-{gi}");
         defs.font_data.insert(name.clone(), egui::FontData::from_owned(bytes));
         for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
@@ -145,11 +150,20 @@ struct ScanOutput {
 enum Msg {
     Scan(Box<ScanOutput>),
     /// One entry per cleaned folder: (path, report, re-scanned folder).
-    Cleaned { results: Vec<(String, CleanReport, DirNode)>, permanent: bool, bin: bool },
+    Cleaned { results: Vec<(String, CleanReport, DirNode)>, permanent: bool, kind: CleanKind },
     FileDeleted { path: String, size: u64, result: Result<(), String>, permanent: bool },
     Uninstall(Vec<UninstallEntry>),
     /// Latest release tag from GitHub; `manual` when the user clicked the button.
     Update { result: Result<String, String>, manual: bool },
+}
+
+/// How a folder was cleaned (decides the status message).
+#[derive(PartialEq, Clone, Copy)]
+enum CleanKind {
+    Folders,
+    RecycleBin,
+    /// A system command run as administrator (`Special::Run`).
+    Command,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -164,6 +178,8 @@ enum Pending {
     Clean(usize),
     CleanMany(Vec<usize>),
     EmptyBin(usize),
+    /// Run the rule's system command (`Special::Run`) as administrator.
+    RunCommand(usize),
     Uninstall(usize),
     DeleteFile(usize),
 }
@@ -227,20 +243,21 @@ impl App {
         {
             let tx = tx.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(Msg::Uninstall(winutil::read_uninstall_entries()));
+                let _ = tx.send(Msg::Uninstall(platform::read_uninstall_entries()));
             });
         }
-        let drives = winutil::list_drives();
-        let drive = if drives.iter().any(|d| d == "C:\\") { "C:\\".to_string() } else { drives.first().cloned().unwrap_or_else(|| "C:\\".into()) };
+        let drives = platform::list_drives();
+        let root = platform::DEFAULT_ROOT;
+        let drive = if drives.iter().any(|d| d == root) { root.to_string() } else { drives.first().cloned().unwrap_or_else(|| root.into()) };
         let args: Vec<String> = std::env::args().collect();
         Self {
             tx,
             rx,
             settings,
-            disk: winutil::disk_space(&drive),
+            disk: platform::disk_space(&drive),
             drives,
             drive,
-            admin: winutil::is_admin(),
+            admin: platform::is_admin(),
             progress: Arc::new(Progress::default()),
             scanning: false,
             scan_started: Instant::now(),
@@ -315,7 +332,7 @@ impl App {
         self.sel_tree = None;
         self.tree_path.clear();
         self.status.clear();
-        self.disk = winutil::disk_space(&self.drive);
+        self.disk = platform::disk_space(&self.drive);
 
         let p = self.progress.clone();
         let tx = self.tx.clone();
@@ -345,7 +362,7 @@ impl App {
         if let Some(d) = &mut self.data {
             for r in &mut d.recs {
                 if matches!(r.cat, Category::NonEssential | Category::OtherProgram) {
-                    r.uninstall = winutil::match_uninstall(&self.uninstall, &r.path);
+                    r.uninstall = platform::match_uninstall(&self.uninstall, &r.path);
                 }
             }
         }
@@ -395,12 +412,12 @@ impl App {
                     }
                     self.status = s;
                     self.checked = out.recs.iter().map(bulk_cleanable).collect();
-                    self.steam_ids = out.recs.iter().map(|r| winutil::steam_app_id(&r.path)).collect();
+                    self.steam_ids = out.recs.iter().map(|r| platform::steam_app_id(&r.path)).collect();
                     self.data = Some(*out);
                     self.attach_uninstall();
-                    self.disk = winutil::disk_space(&self.drive);
+                    self.disk = platform::disk_space(&self.drive);
                 }
-                Msg::Cleaned { results, permanent, bin } => {
+                Msg::Cleaned { results, permanent, kind } => {
                     self.busy = false;
                     self.clean_progress = None;
                     let n = results.len();
@@ -411,10 +428,15 @@ impl App {
                         failed += report.failed;
                         first_error = first_error.or(report.first_error);
                     }
-                    self.status = if bin {
+                    self.status = if kind == CleanKind::RecycleBin {
                         match first_error {
                             None => trf("Recycle Bin emptied - freed {0}.", &[&fmt_size(freed)]),
                             Some(e) => trf("Could not empty the Recycle Bin: {0}", &[&e]),
+                        }
+                    } else if kind == CleanKind::Command {
+                        match first_error {
+                            None => trf("System cleanup finished - freed {0}.", &[&fmt_size(freed)]),
+                            Some(e) => trf("System cleanup didn't run: {0}", &[&e]),
                         }
                     } else {
                         let mut s = trf("Freed {0} from {1} folder(s), {2} items deleted.", &[&fmt_size(freed), &n, &removed]);
@@ -426,7 +448,7 @@ impl App {
                         }
                         s
                     };
-                    self.disk = winutil::disk_space(&self.drive);
+                    self.disk = platform::disk_space(&self.drive);
                 }
                 Msg::FileDeleted { path, size, result, permanent } => {
                     self.busy = false;
@@ -440,7 +462,7 @@ impl App {
                         }
                         Err(e) => self.status = trf("Couldn't delete {0}: {1}", &[&path, &e]),
                     }
-                    self.disk = winutil::disk_space(&self.drive);
+                    self.disk = platform::disk_space(&self.drive);
                 }
             }
         }
@@ -464,7 +486,7 @@ impl App {
             r.size = r.size.saturating_sub(freed);
             r.full = r.full.saturating_sub(freed);
         }
-        let prefix = format!("{}\\", path.to_lowercase());
+        let prefix = format!("{}{SEP}", path.to_lowercase());
         d.files.retain(|f| !f.path.to_lowercase().starts_with(&prefix) || Path::new(&f.path).exists());
         if self.tree_path.len() > idx.len() && self.tree_path.starts_with(&idx) {
             self.tree_path = idx;
@@ -486,7 +508,7 @@ impl App {
         if let Some(r) = d
             .recs
             .iter_mut()
-            .filter(|r| lower.starts_with(&format!("{}\\", r.path.to_lowercase())))
+            .filter(|r| lower.starts_with(&format!("{}{SEP}", r.path.to_lowercase())))
             .max_by_key(|r| r.path.len())
         {
             r.size = r.size.saturating_sub(size);
@@ -497,14 +519,22 @@ impl App {
     fn execute(&mut self, p: Pending, ctx: &egui::Context) {
         let Some(d) = &self.data else { return };
         match p {
-            Pending::Clean(_) | Pending::CleanMany(_) | Pending::EmptyBin(_) => {
-                let bin = matches!(p, Pending::EmptyBin(_));
+            Pending::Clean(_) | Pending::CleanMany(_) | Pending::EmptyBin(_) | Pending::RunCommand(_) => {
+                let kind = match p {
+                    Pending::EmptyBin(_) => CleanKind::RecycleBin,
+                    Pending::RunCommand(_) => CleanKind::Command,
+                    _ => CleanKind::Folders,
+                };
                 let idxs = match p {
-                    Pending::Clean(i) | Pending::EmptyBin(i) => vec![i],
+                    Pending::Clean(i) | Pending::EmptyBin(i) | Pending::RunCommand(i) => vec![i],
                     Pending::CleanMany(v) => v,
                     _ => unreachable!(),
                 };
                 let paths: Vec<String> = idxs.iter().map(|&i| d.recs[i].path.clone()).collect();
+                let command = match d.recs[idxs[0]].special {
+                    Special::Run(c) => c,
+                    _ => "",
+                };
                 let permanent = self.junk_permanent;
                 let drive = d.root_path.clone();
                 let tx = self.tx.clone();
@@ -512,30 +542,35 @@ impl App {
                 let done = Arc::new(AtomicUsize::new(0));
                 self.clean_progress = Some((done.clone(), paths.len()));
                 self.busy = true;
-                self.status = if bin { tr("Emptying Recycle Bin...").to_string() } else { trf("Cleaning {0} folder(s)...", &[&paths.len()]) };
+                self.status = match kind {
+                    CleanKind::RecycleBin => tr("Emptying Recycle Bin...").to_string(),
+                    CleanKind::Command => trf("Running {0}... (your system asks for your password)", &[&command]),
+                    CleanKind::Folders => trf("Cleaning {0} folder(s)...", &[&paths.len()]),
+                };
                 std::thread::spawn(move || {
                     let mut results = Vec::with_capacity(paths.len());
                     for path in paths {
-                        let report = if bin {
-                            match winutil::empty_recycle_bin(&drive) {
-                                Ok(()) => CleanReport::default(),
-                                Err(e) => CleanReport { first_error: Some(e), ..Default::default() },
-                            }
-                        } else {
-                            winutil::clean_contents(Path::new(&path), permanent)
+                        let outcome = |r: Result<(), String>| match r {
+                            Ok(()) => CleanReport::default(),
+                            Err(e) => CleanReport { first_error: Some(e), ..Default::default() },
+                        };
+                        let report = match kind {
+                            CleanKind::RecycleBin => outcome(platform::empty_recycle_bin(&drive, &path)),
+                            CleanKind::Command => outcome(platform::run_privileged(command)),
+                            CleanKind::Folders => platform::clean_contents(Path::new(&path), permanent),
                         };
                         let (node, _) = scanner::scan(Path::new(&path), String::new(), &Progress::default());
                         results.push((path, report, node));
                         done.fetch_add(1, Relaxed);
                         ctx.request_repaint();
                     }
-                    let _ = tx.send(Msg::Cleaned { results, permanent, bin });
+                    let _ = tx.send(Msg::Cleaned { results, permanent, kind });
                     ctx.request_repaint();
                 });
             }
             Pending::Uninstall(i) => {
                 if let Some(u) = d.recs[i].uninstall.and_then(|u| self.uninstall.get(u)) {
-                    self.status = match winutil::run_uninstaller(&u.command) {
+                    self.status = match platform::run_uninstaller(&u.command) {
                         Ok(()) => trf("Started the uninstaller for {0}. Rescan when it's finished to update the sizes.", &[&u.name]),
                         Err(e) => trf("Couldn't start the uninstaller: {0}", &[&e]),
                     };
@@ -548,7 +583,7 @@ impl App {
                 let ctx = ctx.clone();
                 self.busy = true;
                 std::thread::spawn(move || {
-                    let result = winutil::delete_file(Path::new(&path), permanent);
+                    let result = platform::delete_file(Path::new(&path), permanent);
                     let _ = tx.send(Msg::FileDeleted { path, size, result, permanent });
                     ctx.request_repaint();
                 });
@@ -558,10 +593,10 @@ impl App {
 
     fn apply(&mut self, a: Action) {
         match a {
-            Action::Explorer(p, select) => winutil::open_in_explorer(&p, select),
+            Action::Explorer(p, select) => platform::open_in_explorer(&p, select),
             Action::Ask(p) => self.pending = Some(p),
-            Action::DiskCleanup => winutil::open_disk_cleanup(&self.drive),
-            Action::InstalledApps => winutil::open_installed_apps(),
+            Action::DiskCleanup => platform::open_disk_cleanup(&self.drive),
+            Action::InstalledApps => platform::open_installed_apps(),
             Action::ShowInTree(path) => {
                 if let Some(d) = &self.data {
                     if let Some(idx) = scanner::find_path(&d.root, &rel_segs(&d.root_path, &path)) {
@@ -603,7 +638,7 @@ impl App {
                     });
                 });
                 if self.drive != before {
-                    self.disk = winutil::disk_space(&self.drive);
+                    self.disk = platform::disk_space(&self.drive);
                 }
                 if self.scanning {
                     if ui.button(tr("Cancel")).clicked() {
@@ -625,12 +660,13 @@ impl App {
                     ui.separator();
                     if self.admin {
                         ui.label(RichText::new(tr("Running as administrator")).color(Category::Junk.color()));
-                    } else if ui
+                    } else if platform::CAN_RELAUNCH_ADMIN
+                        && ui
                         .button(tr("Restart as administrator"))
                         .on_hover_text(tr("Needed to scan protected folders and clean Windows\\Temp or the Windows Update cache."))
                         .clicked()
                     {
-                        if winutil::relaunch_as_admin() {
+                        if platform::relaunch_as_admin() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         } else {
                             self.status = tr("Administrator restart was cancelled.").to_string();
@@ -693,7 +729,7 @@ impl App {
         if let Some(tag) = self.update_available().map(str::to_string) {
             let btn = egui::Button::new(RichText::new(tr("Update available")).strong().color(Color32::WHITE)).fill(Color32::from_rgb(46, 160, 67));
             if ui.add(btn).on_hover_text(trf("Version {0} is out (you have {1}). Click to open the download page.", &[&tag, &update::current_version()])).clicked() {
-                winutil::open_url(&update::release_url(&tag));
+                platform::open_url(&update::release_url(&tag));
             }
         } else if self.update_checking {
             ui.spinner().on_hover_text(tr("Checking for updates..."));
@@ -717,7 +753,7 @@ impl App {
                 ui.label(tr("A tiny, fast Windows app that scans your drive, finds what is eating your storage and tells you what is safe to delete. Junk first."));
                 ui.add_space(6.0);
                 ui.label(tr("Free and open source (MIT license). No install, no account, no ads, no telemetry."));
-                ui.label(tr("Made by FayFuhrer with Rust and egui."));
+                ui.label(tr("Made by WhyFii with Rust and egui."));
                 ui.add_space(8.0);
                 let links = [
                     (tr("GitHub repository"), update::REPO_URL.to_string()),
@@ -726,7 +762,7 @@ impl App {
                 ];
                 for (text, url) in links {
                     if ui.link(text).on_hover_text(&url).clicked() {
-                        winutil::open_url(&url);
+                        platform::open_url(&url);
                     }
                 }
                 ui.add_space(8.0);
@@ -1194,6 +1230,12 @@ impl App {
                     act = Some(Action::Ask(Pending::Clean(i)));
                 }
             }
+            (_, Special::Run(command)) => {
+                if ui.add_enabled(!self.busy, egui::Button::new(RichText::new(tr("Clean with system tool...")).color(r.cat.color()))).clicked() {
+                    act = Some(Action::Ask(Pending::RunCommand(i)));
+                }
+                ui.label(RichText::new(trf("Runs '{0}' as administrator; your system asks for your password.", &[&command])).small().weak());
+            }
             (_, Special::EmptyRecycleBin) => {
                 if ui.add_enabled(!self.busy, egui::Button::new(RichText::new(tr("Empty Recycle Bin...")).color(r.cat.color()))).clicked() {
                     act = Some(Action::Ask(Pending::EmptyBin(i)));
@@ -1208,7 +1250,7 @@ impl App {
             (Category::NonEssential | Category::OtherProgram, _) if self.steam_ids.get(i).copied().flatten().is_some() => {
                 if ui.button(RichText::new(tr("Uninstall in Steam...")).color(r.cat.color())).clicked() {
                     if let Some(Some(id)) = self.steam_ids.get(i) {
-                        winutil::open_url(&format!("steam://uninstall/{id}"));
+                        platform::open_url(&format!("steam://uninstall/{id}"));
                     }
                 }
                 ui.label(RichText::new(tr("Opens Steam's own uninstall dialog for this game.")).small().weak());
@@ -1291,7 +1333,7 @@ impl App {
         };
         let f = &d.files[i];
         let mut act = None;
-        ui.heading(f.path.rsplit('\\').next().unwrap_or(&f.path));
+        ui.heading(f.path.rsplit(SEP).next().unwrap_or(&f.path));
         category_header(ui, f.cat);
         ui.add_space(6.0);
         ui.label(RichText::new(fmt_size(f.size)).size(22.0).strong());
@@ -1353,6 +1395,18 @@ impl App {
                 trf("All items in the Recycle Bin on {0} ({1}) will be permanently deleted. This cannot be undone.", &[&d.root_path, &fmt_size(d.recs[*i].size)]),
                 tr("Empty Recycle Bin"),
             ),
+            Pending::RunCommand(i) => {
+                let r = &d.recs[*i];
+                let command = match r.special {
+                    Special::Run(c) => c,
+                    _ => "",
+                };
+                (
+                    tr("Run system cleanup?"),
+                    trf("{0}\n({1}) will be cleaned with this command, run as administrator:\n{2}\nYour system asks for your password first.", &[&r.path, &fmt_size(r.size), &command]),
+                    tr("Run"),
+                )
+            }
             Pending::Uninstall(i) => {
                 let name = d.recs[*i].uninstall.and_then(|u| self.uninstall.get(u)).map_or(tr("this program"), |e| e.name.as_str());
                 (
